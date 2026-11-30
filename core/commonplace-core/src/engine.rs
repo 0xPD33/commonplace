@@ -1263,6 +1263,10 @@ impl Engine {
             if first.is_none() {
                 first = Some(ms(t0));
             }
+            // A stray <think> after visible answer text is dropped by split_thinking; stop instead of burning tokens.
+            if !req.think && raw.contains("<think>") {
+                return false;
+            }
             // Each event carries the whole answer and redraws it, so send at most 10 a second; the done event follows.
             if last_event.is_some_and(|t: Instant| t.elapsed().as_millis() < 100) {
                 return !sink.cancelled();

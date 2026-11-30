@@ -112,6 +112,8 @@ struct Inner {
     template_bos: bool,
     /// Proposes tokens for the answer prompt (`GenParams::keep_prefix`).
     drafter: Option<draft::Drafter>,
+    /// Rows of the output head that get exact logits for each token (patch `0018-head-sketch`). 0: all rows.
+    head_sketch_rows: i32,
 }
 
 // SAFETY: all access to the raw pointers goes through the Mutex in LlamaBackend.
@@ -207,10 +209,14 @@ impl LlamaBackend {
         mp.load_mode = if opts.in_ram { sys::LLAMA_LOAD_MODE_NONE } else { sys::LLAMA_LOAD_MODE_MMAP };
         // Ling's vocabulary ids: tokens seen at least twice in the packs and in earlier answers (docs/BENCHMARKS.md, 2026-11-05).
         let head_rows: Vec<i32> = include_bytes!("ling_head_rows.bin").chunks_exact(4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-        if opts.in_ram && path.file_name().is_some_and(|f| f.to_string_lossy().starts_with("Ling-3.0-tiny")) {
+        let ling = opts.in_ram && path.file_name().is_some_and(|f| f.to_string_lossy().starts_with("Ling-3.0-tiny"));
+        if ling {
             mp.head_rows = head_rows.as_ptr();
             mp.n_head_rows = head_rows.len() as i32;
         }
+        // Of the loaded rows, a cheap first pass picks the rows that get exact logits (docs/BENCHMARKS.md, 2026-11-24).
+        let head_sketch_rows = if ling { 4096 } else { 0 };
+        unsafe { sys::ggml_cpu_set_head_sketch_rows(head_sketch_rows) };
         mp.progress_callback = Some(on_load_progress);
         let model = unsafe { sys::llama_model_load_from_file(cpath.as_ptr(), mp) };
         ensure!(!model.is_null(), "failed to load model {}", path.display());
@@ -271,7 +277,7 @@ impl LlamaBackend {
         } else {
             None
         };
-        let mut inner = Inner { model, ctx, threadpool, batch_pool, cache: HashMap::new(), uses: 0, think, think_end: None, batch_threads: opts.batch_threads.max(1), n_batch: 512, state_dir: opts.state_dir.clone(), model_key, template_bos: false, drafter: None };
+        let mut inner = Inner { model, ctx, threadpool, batch_pool, cache: HashMap::new(), uses: 0, think, think_end: None, batch_threads: opts.batch_threads.max(1), n_batch: 512, state_dir: opts.state_dir.clone(), model_key, template_bos: false, drafter: None, head_sketch_rows };
         inner.template_bos = tmpl.contains("bos_token") && !unsafe { sys::llama_vocab_get_add_bos(inner.vocab()) };
         inner.think_end = inner.tokenize("</think>", false).ok().filter(|t| t.len() == 1).map(|t| t[0]);
         if opts.in_ram {
@@ -546,6 +552,8 @@ impl Inner {
         let tail = format!("{tail}{open}");
         let user_toks = self.tokenize_with(user, false, false)?;
         unsafe { sys::llama_head_extra_tokens(self.ctx, user_toks.as_ptr(), user_toks.len() as i32) };
+        // A grammar can force a token that the first pass ranks low, so those prompts compute every row.
+        unsafe { sys::ggml_cpu_set_head_sketch_rows(if p.grammar.is_some() { 0 } else { self.head_sketch_rows }) };
         let mem = unsafe { sys::llama_get_memory(self.ctx) };
         unsafe { sys::llama_memory_clear(mem, true) };
         // Only the answer prompt drafts: the other prompts write a few tokens, too few to pay for the feature copies.

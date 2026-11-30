@@ -1,0 +1,242 @@
+ggml-cpu kleidiai: output head in two passes on a row shortlist
+
+At one token per decode the head is one GEMV over every vocabulary row: 240 MB of int8 weights for Ling-3.0-tiny's
+157,184 rows. ggml_cpu_set_head_sketch_rows(rows) splits it. Pass 1 scores every row from one sign bit per weight
+(30 MB) and the activation in 5 bit planes, with popcounts. A cut from every 16th score keeps about 1.2 * rows rows.
+Pass 2 runs the exact kernel on the packed groups of those rows; the other logits become -1e30. The kept logits are
+bit-identical to the full head's. Only weights that KleidiAI packs as int8 (Q6_K, Q8_0) get a sketch, and only decodes
+of one token use it. The caller sets 0 while a grammar limits the tokens: a forced token can lie below the cut.
+
+Test patch with the same kernel and cut, Pixel 10, Ling, llama-bench at depth 1,100: 26.2 tok/s with the full head,
+30.4 tok/s at 4,096 rows (docs/BENCHMARKS.md, 2026-11-16). Under QEMU on 19 prompts in 9 languages, about 2,200
+positions, the cut at 4,096 rows missed no row that the sampler can pick (top 40, within 10 logits of the best row).
+Pending: the app on the phone, memory, load time and the eval answers.
+
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index dc6453c..9c273fa 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -109,6 +109,11 @@ extern "C" {
+     GGML_BACKEND_API int ggml_cpu_has_wasm_simd  (void);
+     GGML_BACKEND_API int ggml_cpu_has_llamafile  (void);
+ 
++    // Output head on a shortlist of rows (arm64 with KleidiAI, int8 head, one token per decode): about `rows` rows get
++    // exact logits, the others -1e30. 0: all rows. Set it before the model loads; a later call changes the count or
++    // turns the shortlist off for the decodes that follow. Use 0 while a grammar limits the tokens.
++    GGML_BACKEND_API void ggml_cpu_set_head_sketch_rows(int rows);
++
+     // Internal types and functions exposed for tests and benchmarks
+ 
+     typedef void (*ggml_vec_dot_t)  (int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT x, size_t bx,
+diff --git a/ggml/src/ggml-cpu/ggml-cpu-impl.h b/ggml/src/ggml-cpu/ggml-cpu-impl.h
+index 0d48c9a..ddac1ac 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu-impl.h
++++ b/ggml/src/ggml-cpu/ggml-cpu-impl.h
+@@ -535,6 +535,8 @@ void ggml_barrier(struct ggml_threadpool * tp);
+ void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
+ int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
+ 
++int ggml_cpu_head_sketch_rows(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 402a910..968d9cb 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -638,6 +638,16 @@ int ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value) {
+     return atomic_fetch_add_explicit(&tp->current_chunk, value, memory_order_relaxed);
+ }
+ 
++static atomic_int g_head_sketch_rows = 0;
++
++void ggml_cpu_set_head_sketch_rows(int rows) {
++    atomic_store_explicit(&g_head_sketch_rows, rows, memory_order_relaxed);
++}
++
++int ggml_cpu_head_sketch_rows(void) {
++    return atomic_load_explicit(&g_head_sketch_rows, memory_order_relaxed);
++}
++
+ #if defined(__gnu_linux__)
+ static cpu_set_t ggml_get_numa_affinity(void) {
+     cpu_set_t cpuset;
+diff --git a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
+index 57a4a56..df4b968 100644
+--- a/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
++++ b/ggml/src/ggml-cpu/kleidiai/kleidiai.cpp
+@@ -9,6 +9,8 @@
+ #include <cfloat>
+ #include <cctype>
+ #include <algorithm>
++#include <functional>
++#include <memory>
+ #include <cmath>
+ #include <stdexcept>
+ #include <stdint.h>
+@@ -654,6 +656,103 @@ static inline int64_t ggml_ne(const ggml_tensor * tensor, int dim) {
+     return tensor->ne[dim];
+ }
+ 
++// The output head in two passes (ggml_cpu_set_head_sketch_rows). Pass 1 scores every row from one sign bit per weight
++// and the activation in 5 bits. Pass 2 runs the exact kernel on the rows above a cut; the other logits become -1e30.
++struct kleidiai_head_sketch {
++    static constexpr size_t max_k = 31 * 128;  // run_scores sums up to 8 per 128 weights in a byte
++
++    const void * weight;
++    size_t n, k;
++    std::vector<uint8_t> bits;    // bit i of a row is set when weight i is negative
++    std::vector<float>   scale;   // mean absolute weight of the row
++    std::vector<float>   score;
++    std::vector<float>   sample;
++    float threshold = 0.0f;
++
++    static bool fits(size_t n, size_t k) {
++        return k % 128 == 0 && k <= max_k && n >= 16 * 64;
++    }
++
++    kleidiai_head_sketch(const void * weight, const int8_t * q, const float * q_scale, size_t n, size_t k)
++        : weight(weight), n(n), k(k), bits(n * k / 8, 0), scale(n), score(n), sample((n + 15) / 16) {
++        for (size_t r = 0; r < n; ++r) {
++            int64_t sum = 0;
++            for (size_t i = 0; i < k; ++i) {
++                const int v = q[r * k + i];
++                sum += v < 0 ? -v : v;
++                bits[(r * k + i) / 8] |= (uint8_t) ((v < 0) << (i % 8));
++            }
++            scale[r] = q_scale[r] * (float) sum / (float) k;
++        }
++    }
++
++    // planes: 5 bit planes of the activation as integers in [-15, 15] (two's complement), each k / 8 bytes, bit order as
++    // in bits. Returns the sum of the integers.
++    int32_t make_planes(const float * x, uint8_t * planes) const {
++        float max_abs = 0.0f;
++        for (size_t i = 0; i < k; ++i) {
++            max_abs = std::max(max_abs, std::fabs(x[i]));
++        }
++        const float s = max_abs > 0.0f ? 15.0f / max_abs : 0.0f;
++        memset(planes, 0, 5 * k / 8);
++        int32_t total = 0;
++        for (size_t i = 0; i < k; ++i) {
++            const int v = (int) std::lround(x[i] * s);
++            total += v;
++            for (int p = 0; p < 5; ++p) {
++                planes[p * (k / 8) + i / 8] |= (uint8_t) (((v >> p) & 1) << (i % 8));
++            }
++        }
++        return total;
++    }
++
++    // score = scale * (sum of x over the positive weights - sum over the negative weights). The sum over the negative
++    // weights is a weighted sum of popcounts, one per bit plane.
++    void run_scores(const uint8_t * planes, int32_t total, size_t start, size_t count) {
++        const size_t row_bytes = k / 8;
++        for (size_t r = start; r < start + count; ++r) {
++            const uint8_t * b = bits.data() + r * row_bytes;
++            uint8x16_t acc[5];
++            for (int p = 0; p < 5; ++p) {
++                acc[p] = vdupq_n_u8(0);
++            }
++            for (size_t i = 0; i < row_bytes; i += 16) {
++                const uint8x16_t v = vld1q_u8(b + i);
++                for (int p = 0; p < 5; ++p) {
++                    acc[p] = vaddq_u8(acc[p], vcntq_u8(vandq_u8(v, vld1q_u8(planes + p * row_bytes + i))));
++                }
++            }
++            const int32_t neg = (int32_t) vaddlvq_u8(acc[0]) + 2 * (int32_t) vaddlvq_u8(acc[1]) + 4 * (int32_t) vaddlvq_u8(acc[2]) +
++                                8 * (int32_t) vaddlvq_u8(acc[3]) - 16 * (int32_t) vaddlvq_u8(acc[4]);
++            score[r] = scale[r] * (float) (total - 2 * neg);
++        }
++    }
++
++    // The cut comes from every 16th score. Its rank lies 3 standard deviations above rows / 16, so about 1.2 * rows
++    // rows pass at 4,096, and rarely fewer than rows.
++    void select(size_t rows) {
++        for (size_t i = 0; i < sample.size(); ++i) {
++            sample[i] = score[16 * i];
++        }
++        const size_t want = std::min(sample.size() - 1, rows / 16 + (size_t) (3.0 * std::sqrt((double) rows / 16.0)));
++        std::nth_element(sample.begin(), sample.begin() + want, sample.end(), std::greater<float>());
++        threshold = sample[want];
++    }
++
++    // Pass 2 runs whole packed groups of nr rows.
++    bool keep_group(size_t start, size_t nr) const {
++        for (size_t r = start; r < std::min(n, start + nr); ++r) {
++            if (score[r] >= threshold) {
++                return true;
++            }
++        }
++        return false;
++    }
++};
++
++// The sketch of the output head that loaded last.
++static std::unique_ptr<kleidiai_head_sketch> kleidiai_head;
++
+ namespace ggml::cpu::kleidiai {
+ 
+ static size_t round_down(size_t x, size_t y) {
+@@ -1463,6 +1562,46 @@ class tensor_traits : public ggml::cpu::tensor_traits {
+             // Publishes both LHS packing and the initialized dynamic chunk queue.
+             ggml_barrier(params->threadpool);
+ 
++            const size_t sketch_rows = (size_t) std::max(0, ggml_cpu_head_sketch_rows());
++            kleidiai_head_sketch * sk = kleidiai_head.get();
++            if (sk && sk->weight == src0->data && sk->n == n && sk->k == k && sketch_rows > 0 && sketch_rows < n && is_gemv && ne12 == 1 &&
++                    runtime_count == 1 && active_threads == nth_total && chunk_cols % runtime[0].nr == 0) {
++                runtime_slot & slot = runtime[0];
++                uint8_t planes[5 * kleidiai_head_sketch::max_k / 8];
++                const int32_t total = sk->make_planes(reinterpret_cast<const float *>(lhs_batch_base), planes);
++                for (int c = ith_total; c < nchunk; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++                    const size_t start = (size_t) c * chunk_cols;
++                    if (start < n) {
++                        sk->run_scores(planes, total, start, std::min(chunk_cols, n - start));
++                    }
++                }
++                ggml_barrier(params->threadpool);
++                if (ith_total == 0) {
++                    sk->select(sketch_rows);
++                    ggml_threadpool_chunk_set(params->threadpool, active_threads);
++                }
++                ggml_barrier(params->threadpool);
++                float * logits = reinterpret_cast<float *>(dst_batch_base);
++                for (int c = ith_total; c < nchunk; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
++                    const size_t end = std::min(n, ((size_t) c + 1) * chunk_cols);
++                    for (size_t g = (size_t) c * chunk_cols; g < end; ) {
++                        // The kernel takes each run of packed groups that hold a row above the cut.
++                        size_t run_end = g;
++                        while (run_end < end && sk->keep_group(run_end, slot.nr)) {
++                            run_end = std::min(end, run_end + slot.nr);
++                        }
++                        if (run_end > g) {
++                            run_chunk(slot, g, run_end - g, dst_batch_base);
++                        } else {
++                            run_end = std::min(end, g + slot.nr);
++                            std::fill(logits + g, logits + run_end, -1e30f);
++                        }
++                        g = run_end;
++                    }
++                }
++                return true;
++            }
++
+             if (local_slot != -1) {
+                 runtime_slot & slot = runtime[local_slot];
+                 int current_chunk = ith_total;
+@@ -1599,6 +1738,13 @@ public:
+             }
+         }
+ 
++        if (strcmp(tensor->name, "output.weight") == 0) {
++            kleidiai_head.reset();
++            if (ggml_cpu_head_sketch_rows() > 0 && !qdata.empty() && kleidiai_head_sketch::fits(n, k)) {
++                kleidiai_head = std::make_unique<kleidiai_head_sketch>(tensor->data, qdata.data(), scales.data(), n, k);
++            }
++        }
++
+         if (want_f32 && slot_total > 0) {
+             bias.resize(n, 0.0f);
+         }

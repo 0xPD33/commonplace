@@ -91,7 +91,7 @@ fn main() {
     let bindings = bindgen::Builder::default()
         .header(root.join("include/llama.h").to_string_lossy())
         .clang_arg(format!("-I{}", root.join("ggml/include").display()))
-        .allowlist_function("llama_.*|ggml_threadpool_.*|ggml_backend_load_all")
+        .allowlist_function("llama_.*|ggml_threadpool_.*|ggml_backend_load_all|ggml_cpu_set_head_sketch_rows")
         .allowlist_type("llama_.*|ggml_threadpool_params")
         .prepend_enum_name(false)
         .generate()

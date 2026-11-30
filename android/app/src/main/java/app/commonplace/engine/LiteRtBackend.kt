@@ -18,8 +18,6 @@ import com.google.ai.edge.litertlm.ResponseCallback
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.Session
 import com.google.ai.edge.litertlm.SessionConfig
-import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
-import com.google.ai.edge.litertlm.SpeculativeDecodingMode
 import com.google.ai.edge.litertlm.ThinkingConfig
 import uniffi.commonplace_ffi.CpException
 import uniffi.commonplace_ffi.ForeignLlm
@@ -46,19 +44,11 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
     @Volatile private var cancelRequested = false
 
     /** A session whose prompt start runs through the NPU while the Rust core searches ([prepare]). */
-    private class Prepared(val system: String, val prefix: String, val thread: Thread) {
-        @Volatile var session: Session? = null
+    private class Prepared(val system: String, val prefix: String, val session: Session, val thread: Thread) {
         @Volatile var error: Throwable? = null
         @Volatile var prefillMs = 0.0
     }
     @Volatile private var prepared: Prepared? = null
-
-    private data class PrefixKey(val system: String, val temperature: Float, val topP: Float)
-    private val cacheLock = Any()
-    private val sessionPrefixes = LinkedHashMap<PrefixKey, Session>()
-    private val conversationPrefixes = LinkedHashMap<PrefixKey, Conversation>()
-    @Volatile private var sessionCloneSupported = true
-    @Volatile private var convCloneSupported = true
 
     // Gemma's chat template around the system and user text, rendered by LiteRT itself in [initialize].
     private var systemStart = ""
@@ -72,10 +62,6 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         else -> "cpu"
     }
 
-    private fun speculativeConfig() = SpeculativeDecodingConfig(
-        mode = if (speculative && backendName == "npu") SpeculativeDecodingMode.ON else SpeculativeDecodingMode.OFF,
-    )
-
     private fun samplerConfig(temperature: Float, topP: Float) = SamplerConfig(
         topK = 40,
         topP = topP.toDouble(),
@@ -84,22 +70,16 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
 
     fun initialize() {
         if (engine != null) return
-        // Process-wide flag, read when the engine is created. The benchmark gives the real token counts.
+        // Process-wide flags, read when the engine is created. The benchmark gives the real token counts.
         ExperimentalFlags.enableBenchmark = true
+        // The NPU files carry the draft model: decode 19 → 27–31 tok/s on a Pixel 10 (docs/BENCHMARKS.md). GPU and CPU are unmeasured.
+        ExperimentalFlags.enableSpeculativeDecoding = speculative && backendName == "npu"
         val backend = when (backendName) {
             "npu" -> LiteBackend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
             "gpu" -> LiteBackend.GPU()
             else -> LiteBackend.CPU()
         }
-        val e = Engine(
-            EngineConfig(
-                modelPath = modelPath,
-                backend = backend,
-                cacheDir = context.cacheDir.path,
-                // The NPU files carry the draft model: decode 19 → 27–31 tok/s on a Pixel 10 (docs/BENCHMARKS.md).
-                speculativeDecodingConfig = speculativeConfig(),
-            ),
-        )
+        val e = Engine(EngineConfig(modelPath = modelPath, backend = backend, cacheDir = context.cacheDir.path))
         try {
             e.initialize()
         } catch (t: Throwable) {
@@ -125,22 +105,16 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         // This call has no error result, so an exception would panic in the core. Without it, generate only takes longer.
         try {
             discardPrepared()
+            val session = e.createSession(sessionConfig(temperature, topP))
+            val text = systemStart + system.trim() + systemEnd + userStart + userPrefix
             lateinit var p: Prepared
             val thread = Thread {
                 val t = System.nanoTime()
-                runCatching {
-                    val (session, cached) = acquireSessionPrefix(e, system, temperature, topP)
-                    p.session = session
-                    val tail = userStart + userPrefix
-                    session.runPrefill(listOf(InputData.Text(tail)))
-                    p.prefillMs = (System.nanoTime() - t) / 1e6
-                    Log.i(TAG, "prepare: prefilled ${tail.length} suffix chars (prefix cached=$cached) in ${p.prefillMs.toInt()} ms")
-                }.onFailure {
-                    p.error = it
-                    p.prefillMs = (System.nanoTime() - t) / 1e6
-                }
+                runCatching { session.runPrefill(listOf(InputData.Text(text))) }.onFailure { p.error = it }
+                p.prefillMs = (System.nanoTime() - t) / 1e6
+                Log.i(TAG, "prepare: prefilled ${text.length} chars in ${p.prefillMs.toInt()} ms")
             }
-            p = Prepared(system, userPrefix, thread)
+            p = Prepared(system, userPrefix, session, thread)
             prepared = p
             thread.start()
         } catch (t: Throwable) {
@@ -148,118 +122,16 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         }
     }
 
-    private fun acquireSessionPrefix(e: Engine, system: String, temperature: Float, topP: Float): Pair<Session, Boolean> {
-        val key = PrefixKey(system, temperature, topP)
-        if (sessionCloneSupported) {
-            synchronized(cacheLock) {
-                val base = sessionPrefixes[key]
-                if (base != null && base.isAlive) {
-                    val cloned = runCatching { base.clone() }.getOrElse { t ->
-                        Log.w(TAG, "Session.clone failed; falling back to fresh prefill", t)
-                        sessionCloneSupported = false
-                        null
-                    }
-                    if (cloned != null) return cloned to true
-                }
-            }
-        }
-        val base = e.createSession(sessionConfig(temperature, topP))
-        try {
-            base.runPrefill(listOf(InputData.Text(systemStart + system.trim() + systemEnd)))
-            if (sessionCloneSupported) {
-                val work = runCatching { base.clone() }.getOrElse { t ->
-                    Log.w(TAG, "Session.clone unsupported; disabling session prefix cache", t)
-                    sessionCloneSupported = false
-                    null
-                }
-                if (work != null) {
-                    synchronized(cacheLock) {
-                        putBounded(sessionPrefixes, key, base) { it.close() }
-                    }
-                    return work to false
-                }
-            }
-            return base to false
-        } catch (t: Throwable) {
-            runCatching { base.close() }
-            throw t
-        }
-    }
-
-    private fun acquireConversation(e: Engine, system: String, temperature: Float, topP: Float, jsonOnly: Boolean): Conversation {
-        val key = PrefixKey(system, temperature, topP)
-        if (!jsonOnly && convCloneSupported) {
-            synchronized(cacheLock) {
-                val base = conversationPrefixes[key]
-                if (base != null && base.isAlive) {
-                    val cloned = runCatching { base.clone() }.getOrElse { t ->
-                        Log.w(TAG, "Conversation.clone failed; falling back to fresh conversation", t)
-                        convCloneSupported = false
-                        null
-                    }
-                    if (cloned != null) return cloned
-                }
-            }
-            val base = e.createConversation(conversationConfig(system, temperature, topP, prefillPrefaceOnInit = true))
-            try {
-                val work = runCatching { base.clone() }.getOrElse { t ->
-                    Log.w(TAG, "Conversation.clone unsupported; disabling conversation prefix cache", t)
-                    convCloneSupported = false
-                    null
-                }
-                if (work != null) {
-                    synchronized(cacheLock) {
-                        putBounded(conversationPrefixes, key, base) { it.close() }
-                    }
-                    return work
-                }
-                return base
-            } catch (t: Throwable) {
-                runCatching { base.close() }
-                throw t
-            }
-        }
-        return e.createConversation(conversationConfig(system, temperature, topP, prefillPrefaceOnInit = false))
-    }
-
-    private fun <K, V> putBounded(map: LinkedHashMap<K, V>, key: K, value: V, close: (V) -> Unit) {
-        map.remove(key)?.let { runCatching { close(it) } }
-        while (map.size >= MAX_CACHED_PREFIXES) {
-            val oldest = map.entries.iterator().next()
-            map.remove(oldest.key)
-            runCatching { close(oldest.value) }
-        }
-        map[key] = value
-    }
-
-    private fun clearPrefixCaches() {
-        synchronized(cacheLock) {
-            sessionPrefixes.values.forEach { runCatching { it.close() } }
-            sessionPrefixes.clear()
-            conversationPrefixes.values.forEach { runCatching { it.close() } }
-            conversationPrefixes.clear()
-        }
-    }
-
     private fun discardPrepared() {
         val p = prepared ?: return
         prepared = null
         p.thread.join()
-        p.session?.close()
+        p.session.close()
     }
 
     private fun sessionConfig(temperature: Float, topP: Float) = SessionConfig(
         samplerConfig = samplerConfig(temperature, topP),
-        speculativeDecodingConfig = speculativeConfig(),
-    )
-
-    private fun conversationConfig(system: String, temperature: Float, topP: Float, prefillPrefaceOnInit: Boolean) = ConversationConfig(
-        systemInstruction = Contents.of(system),
-        samplerConfig = samplerConfig(temperature, topP),
-        // Gemma 4 writes its reasoning as <|channel>thought … <channel|>; LiteRT moves it into Message.channels.
-        channels = listOf(Channel("thought", "<|channel>thought", "<channel|>")),
-        prefillPrefaceOnInit = prefillPrefaceOnInit,
-        speculativeDecodingConfig = speculativeConfig(),
+        enableSpeculativeDecoding = speculative && backendName == "npu",
     )
 
     /** Stop the running generate. It may have closed its conversation in this moment, so a failure here means nothing. */
@@ -274,7 +146,6 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         synchronized(lock) {
             runCatching {
                 discardPrepared()
-                clearPrefixCaches()
                 engine?.close()
             }.onFailure { Log.w(TAG, "close failed", it) }
             engine = null
@@ -299,13 +170,18 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         if (p != null) {
             prepared = null
             p.thread.join()
-            val preparedSession = p.session
-            if (preparedSession != null && p.error == null && thinkBudget == null && !jsonOnly && p.system == system && user.startsWith(p.prefix)) {
-                return@synchronized resume(p, preparedSession, user.substring(p.prefix.length), maxTokens, sink)
+            if (p.error == null && thinkBudget == null && !jsonOnly && p.system == system && user.startsWith(p.prefix)) {
+                return@synchronized resume(p, p.session, user.substring(p.prefix.length), maxTokens, sink)
             }
             p.error?.let { Log.w(TAG, "prepare failed", it) }
-            preparedSession?.close()
+            p.session.close()
         }
+        val cfg = ConversationConfig(
+            systemInstruction = Contents.of(system),
+            samplerConfig = samplerConfig(temperature, topP),
+            // Gemma 4 writes its reasoning as <|channel>thought … <channel|>; LiteRT moves it into Message.channels.
+            channels = listOf(Channel("thought", "<|channel>thought", "<channel|>")),
+        )
         val start = System.nanoTime()
         var first = 0L
         var tokens = 0u
@@ -321,7 +197,7 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         val thinkCfg = thinkBudget?.let { ThinkingConfig(enableThinking = true, thinkingTokenBudget = it.toInt()) }
             ?: ThinkingConfig(enableThinking = false)
         val done = CountDownLatch(1)
-        acquireConversation(e, system, temperature, topP, jsonOnly).use { conv ->
+        e.createConversation(cfg).use { conv ->
             running = conv
             try {
                 conv.sendMessageAsync(
@@ -523,7 +399,6 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         const val TAG = "LiteRtBackend"
         const val MARK = "@@COMMONPLACE@@"
         const val USER_MARK = "@@COMMONPLACE_USER@@"
-        const val MAX_CACHED_PREFIXES = 2
         const val MAX_EMPTY_TAIL_CHUNKS = 8
         const val THOUGHT_OPEN = "<|channel>thought"
         const val THOUGHT_CLOSE = "<channel|>"

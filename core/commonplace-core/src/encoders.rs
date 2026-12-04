@@ -173,15 +173,20 @@ impl Head {
         &FOLLOW_UP_HEAD
     }
 
-    /// Labels with their probabilities, most likely first; empty when the embedding does not fit.
-    fn ranked(&self, emb: &[f32]) -> Vec<(&str, f32)> {
+    /// Probabilities in `labels` order; empty when the embedding does not fit.
+    pub fn probs(&self, emb: &[f32]) -> Vec<f32> {
         if self.w.first().is_none_or(|row| row.len() != emb.len()) {
             return vec![];
         }
         let logits: Vec<f32> = self.w.iter().zip(&self.b).map(|(row, b)| row.iter().zip(emb).map(|(w, x)| w * x).sum::<f32>() + b).collect();
         let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let sum: f32 = logits.iter().map(|z| (z - max).exp()).sum();
-        let mut out: Vec<(&str, f32)> = self.labels.iter().zip(&logits).map(|(l, z)| (l.as_str(), (z - max).exp() / sum)).collect();
+        logits.iter().map(|z| (z - max).exp() / sum).collect()
+    }
+
+    /// Labels with their probabilities, most likely first; empty when the embedding does not fit.
+    fn ranked(&self, emb: &[f32]) -> Vec<(&str, f32)> {
+        let mut out: Vec<(&str, f32)> = self.labels.iter().zip(self.probs(emb)).map(|(l, p)| (l.as_str(), p)).collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out
     }

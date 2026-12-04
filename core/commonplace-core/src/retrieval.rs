@@ -128,6 +128,8 @@ pub struct Retriever<'a> {
     pub scope: &'a [String],
     /// Precomputed query vector and the exact query text it encodes, so `search` does not run `enc` twice.
     pub query_emb: Option<(&'a str, &'a [f32])>,
+    /// Intent probabilities from `Head::intent().probs()`, used by pack calibration.
+    pub intent_probs: Option<&'a [f32]>,
 }
 
 impl Retriever<'_> {
@@ -277,8 +279,8 @@ impl Retriever<'_> {
             .collect())
     }
 
-    fn pack_penalty(&self, pack: u8) -> f32 {
-        if self.lib.packs[pack as usize].manifest.pack_id.starts_with("wikiquote") { QUOTE_PENALTY } else { 0.0 }
+    fn pack_offset(&self, pack: u8) -> f32 {
+        PACK_CAL.offset(&self.lib.packs[pack as usize].manifest.pack_id, self.intent_probs)
     }
 
     /// Load passages and article metadata for (pack, pid) pairs, preserving order.
@@ -334,7 +336,7 @@ impl Retriever<'_> {
             let n = hits.len() as f32;
             for ((&i, s), sent) in todo.iter().zip(scores).zip(sents) {
                 let blend = self.s.rerank_blend * (1.0 - i as f32 / n);
-                hits[i].rerank = Some(s - list_penalty(&hits[i].article.title) - self.pack_penalty(hits[i].pack) + blend);
+                hits[i].rerank = Some(s - list_penalty(&hits[i].article.title) + self.pack_offset(hits[i].pack) + blend);
                 hits[i].sentence_scores = self.s.sentence_head.then_some(sent);
             }
             hits.sort_unstable_by(|a, b| b.score().total_cmp(&a.score()));
@@ -353,29 +355,41 @@ impl Retriever<'_> {
     }
 }
 
-/// Pick up to `n` hits, at most `per_article` per article, making sure each `must` article appears once.
-/// The `must` hits come first, so an evidence budget cannot cut them; the rest follow by score.
+/// Pick up to `n` hits, keeping each `must` article first. Pass 1 allows only one pack per normalized title
+/// (the highest-scoring pack for that title wins, blocking cross-pack echoes such as Wikiquote or Wikivoyage
+/// alongside Wikipedia) and at most `per_article` passages from that article. Pass 2 fills remaining slots
+/// when fewer than `n` hits qualify.
 pub fn select_diverse(hits: &[Hit], n: usize, per_article: usize, must: &[(u8, u32)]) -> Vec<Hit> {
     let mut out: Vec<Hit> = Vec::new();
     let mut count: HashMap<(u8, u32), usize> = HashMap::new();
+    let mut title_pack: HashMap<String, u8> = HashMap::new();
+    let norm = |t: &str| t.trim().to_ascii_lowercase();
     for m in must {
         if let Some(h) = hits.iter().find(|h| (h.pack, h.article.id) == *m) {
             out.push(h.clone());
             *count.entry(*m).or_default() += 1;
+            title_pack.entry(norm(&h.article.title)).or_insert(h.pack);
         }
     }
     let pinned = out.len();
-    for h in hits {
-        if out.len() >= n {
-            break;
-        }
-        if out.iter().any(|o| o.pack == h.pack && o.pid == h.pid) {
-            continue;
-        }
-        let c = count.entry((h.pack, h.article.id)).or_default();
-        if *c < per_article {
-            *c += 1;
-            out.push(h.clone());
+    for pass in 0..2 {
+        for h in hits {
+            if out.len() >= n {
+                break;
+            }
+            if out.iter().any(|o| o.pack == h.pack && o.pid == h.pid) {
+                continue;
+            }
+            let nt = norm(&h.article.title);
+            if pass == 0 && title_pack.get(&nt).is_some_and(|&p| p != h.pack) {
+                continue;
+            }
+            let c = count.entry((h.pack, h.article.id)).or_default();
+            if *c < per_article {
+                *c += 1;
+                title_pack.entry(nt).or_insert(h.pack);
+                out.push(h.clone());
+            }
         }
     }
     out[pinned..].sort_by(|a, b| b.score().total_cmp(&a.score()));
@@ -393,6 +407,30 @@ fn list_penalty(title: &str) -> f32 {
     if listy { LIST_PENALTY } else { 0.0 }
 }
 
-/// Rerank penalty for quotation pages (Wikiquote): they repeat the topic's name in every line, so the reranker
-/// scores them high, but they seldom state the fact a question asks for.
-const QUOTE_PENALTY: f32 = 0.5;
+/// Trained pack x intent rerank score offsets (`pipeline/commonplace_pipeline/pack_cal.py`).
+#[derive(serde::Deserialize)]
+struct PackCal {
+    packs: HashMap<String, PackCalEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct PackCalEntry {
+    b: f32,
+    w: Vec<f32>,
+}
+
+static PACK_CAL: std::sync::LazyLock<PackCal> =
+    std::sync::LazyLock::new(|| serde_json::from_str(include_str!("pack_cal.json")).expect("pack_cal.json"));
+
+impl PackCal {
+    fn offset(&self, pack_id: &str, intent_probs: Option<&[f32]>) -> f32 {
+        let Some(e) = self.packs.get(pack_id) else { return 0.0 };
+        match intent_probs {
+            Some(p) if p.len() == e.w.len() => e.b + e.w.iter().zip(p).map(|(w, x)| w * x).sum::<f32>(),
+            _ => {
+                let mean_w = if e.w.is_empty() { 0.0 } else { e.w.iter().sum::<f32>() / e.w.len() as f32 };
+                e.b + mean_w
+            }
+        }
+    }
+}

@@ -401,7 +401,7 @@ impl Engine {
         let lib = self.library();
         let s = self.settings.read().unwrap().clone();
         let route = route::route(&lib, query, self.rr.as_ref(), &[], &[]);
-        let retriever = Retriever { lib: &lib, enc: self.enc.as_ref(), rr: self.rr.as_ref(), s: &s.retrieval, scope: &[], query_emb: None };
+        let retriever = Retriever { lib: &lib, enc: self.enc.as_ref(), rr: self.rr.as_ref(), s: &s.retrieval, scope: &[], query_emb: None, intent_probs: None };
         let mut st = Default::default();
         let mut hits = match depth {
             Some(d) => retriever.candidate_dump(&route.query, &route.entities, d)?,
@@ -1030,6 +1030,7 @@ impl Engine {
         if let Some((_, l)) = llm.as_ref().filter(|_| !req.history.is_empty() && !req.think) {
             l.prepare(&system, &prompts::synthesis_user_prefix(&asked, &earlier), &GenParams::synthesis(s.max_answer_tokens));
         }
+        let intent_probs: Option<Vec<f32>> = emb.as_deref().map(|e| Head::intent().probs(e)).filter(|v| !v.is_empty());
         let retriever = Retriever {
             lib: &lib,
             enc: self.enc.as_ref(),
@@ -1037,15 +1038,15 @@ impl Engine {
             s: &s.retrieval,
             scope: &req.packs,
             query_emb: emb.as_deref().map(|e| (raw_query.as_str(), e)),
+            intent_probs: intent_probs.as_deref(),
         };
         let ranked = retriever.ranked(&route.query, &route.entities, &mut rec.retrieval)?;
-        // At most three passages per article, so one long article cannot crowd out the others. "Tell me more"
-        // wants new facts: the passages the last turn showed only fill slots that no other passage can.
+        // One passage per title on pass 1, falling back up to two per article when pools are short.
         let shown: HashSet<(&str, u32)> = prev.filter(|_| expand && !check).map_or_else(HashSet::new, |p| p.sources.iter().map(|r| (r.pack_id.as_str(), r.passage_id)).collect());
         let pick = |ranked: &[Hit]| {
             let (old, fresh): (Vec<Hit>, Vec<Hit>) = ranked.iter().cloned().partition(|h| shown.contains(&(lib.packs[h.pack as usize].manifest.pack_id.as_str(), h.pid)));
-            let mut hits = select_diverse(&fresh, s.retrieval.rerank_keep, 3, &[]);
-            hits.extend(select_diverse(&old, s.retrieval.rerank_keep - hits.len(), 3, &[]));
+            let mut hits = select_diverse(&fresh, s.retrieval.rerank_keep, 2, &[]);
+            hits.extend(select_diverse(&old, s.retrieval.rerank_keep - hits.len(), 2, &[]));
             hits
         };
         let mut hits = pick(&ranked);
@@ -1161,7 +1162,7 @@ impl Engine {
                     }
                 }
             }
-            hits = select_diverse(&reranked, 10, 3, &must);
+            hits = select_diverse(&reranked, 10, 2, &must);
         }
         if sink.cancelled() {
             return Ok(finish(rec, vec![], vec![], card));

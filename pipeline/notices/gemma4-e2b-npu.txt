@@ -2,7 +2,7 @@ Gemma 4 E2B for the Tensor G5 NPU (pack gemma4-e2b-npu)
 
 CREDIT
 Model: Gemma 4 E2B by Google (https://huggingface.co/google/gemma-4-E2B-it).
-File: gemma-4-E2B-it_Google_Tensor_G5.litertlm, published by Google AI Edge at https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm (revision b3ca0d2f076785a8f4b2219ddbd2bdb99954eae1, SHA-256 af1082986639ecde7db95d91be6fe54f8b6b458104734c5bafc204e69d6852dc). Commonplace did not change it. The file is compiled for the Google Tensor G5 chip and runs only on it.
+File: gemma-4-E2B-it_Google_Tensor_G5.litertlm, published by Google AI Edge at https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm (revision 2e12bfd869b2962984f97a1f2a26807316d534cc, SHA-256 72d056066f34362adcecf6b76995de67ad899f6f33dfe9079593c1acd2984191). Commonplace did not change it. The file is compiled for the Google Tensor G5 chip and runs only on it.
 
 LICENSE
 Apache License, Version 2.0, the license of google/gemma-4-E2B-it and litert-community/gemma-4-E2B-it-litert-lm. The full text follows.

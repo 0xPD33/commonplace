@@ -22,7 +22,7 @@ MXBAI=mixedbread-ai/mxbai-embed-large-v1; MXBAI_REV=b33106f585b9ce46904ad7443a3b
 MINICPM=0xPD33/MiniCPM5-2B-pureQ4_0-GGUF; MINICPM_REV=76674264cc1a1b11939b0e6875571d4aae84cb18
 LFM_F=LiquidAI/LFM2.5-8B-A1B-GGUF;        LFM_F_REV=49c14831707011e64d70b2ebd8462ba08d608434
 LING=bartowski/Ling-3.0-tiny-GGUF;         LING_REV=ea072726af0d2e8ba325b2f90fc0efa762105a91
-GEMMA=litert-community/gemma-4-E2B-it-litert-lm; GEMMA_REV=b3ca0d2f076785a8f4b2219ddbd2bdb99954eae1
+GEMMA=litert-community/gemma-4-E2B-it-litert-lm; GEMMA_REV=2e12bfd869b2962984f97a1f2a26807316d534cc
 MAPLE=deepgrove/maple-preview-GGUF;       MAPLE_REV=f5466f918e0c50cdb9d4d47a6f35813509a42a30
 STT_URL=https://download.moonshine.ai/model/medium-streaming-en/quantized_26_08_21
 PHONON=gradium/phonon-31m-en;             PHONON_REV=92741c5b07d085ff840e26fea8ce43110b87852f

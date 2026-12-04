@@ -27,7 +27,7 @@ Tap a file under **Get more**, download it, then tap **Install from Downloads**.
 | `minicpm5-2b.tar` | 1.4 GB | The small model, for a phone with the 12 GB starter set. Select it in Settings. |
 | `voice-en.tar` | 0.3 GB | Voice input in English. About 0.6 GB of extra RAM while the mic is on. The mic button appears on the Ask screen after the install. |
 | `tts-en.tar` | 0.07 GB | Read aloud with a bundled English voice (Phonon) instead of the phone's own voice. About 0.2 GB of extra RAM while it reads. Choose it in Settings, under Read aloud. It needs an arm64 phone. |
-| `gemma4-e2b-npu.tar` | 3.1 GB | Gemma 4 E2B for the Tensor G5 NPU. The app lists it only on phones with that chip. |
+| `gemma4-e2b-npu.tar` | 3.2 GB | Gemma 4 E2B for the Tensor G5 NPU. The app lists it only on phones with that chip. |
 
 All files use 36.5 GB on the phone, and 39.7 GB with the Gemma pack. The app refuses an import that takes the total above 50 GB. In the Library, each knowledge pack has a switch: a pack that is off stays installed, but the app does not search it. [DATASETS](DATASETS.md) lists each pack with its source and license, and [MODELS](MODELS.md) lists the models.
 

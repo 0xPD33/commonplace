@@ -201,15 +201,15 @@ they are stressed, hurt or giving birth.";
 
 /// `earlier`: earlier questions, oldest first, each with an excerpt of its answer without citations (empty: the question alone).
 pub fn synthesis_user(evidence: &str, question: &str, earlier: &[(&str, &str)]) -> String {
+    format!("{}{evidence}\n\nQuestion: {question}", synthesis_user_prefix(question, earlier))
+}
+
+/// The start of `synthesis_user` before the sources: known before the search, so a backend can prefill it.
+pub fn synthesis_user_prefix(question: &str, earlier: &[(&str, &str)]) -> String {
     let turns: String = earlier.iter().map(|(q, a)| if a.is_empty() { format!("User: {q}\n") } else { format!("User: {q}\nYou: {a}\n") }).collect();
     let earlier = if turns.is_empty() { String::new() } else { format!("Earlier exchange (the user already read this; do not repeat it):\n{turns}\n") };
     // The question also comes first, so the model reads the sources with it in mind.
-    format!("{earlier}{}{evidence}\n\nQuestion: {question}", synthesis_user_prefix(question))
-}
-
-/// The start of `synthesis_user` without earlier turns: known before the search, so a backend can prefill it.
-pub fn synthesis_user_prefix(question: &str) -> String {
-    format!("Question: {question}\n\nSources:\n")
+    format!("{earlier}Question: {question}\n\nSources:\n")
 }
 
 pub const REFORMAT_SYSTEM: &str = "You rewrite your previous answer the way the user asks: shorter, simpler, as a list, or

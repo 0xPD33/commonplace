@@ -82,6 +82,13 @@ struct Cached {
     keep: bool,
 }
 
+/// System prefix currently live at positions `0..tokens` in `ctx` (and `drafter.ctx` when `drafted`).
+struct LivePrefix {
+    system: String,
+    tokens: usize,
+    drafted: bool,
+}
+
 /// The cache holds at most this many system prompts. The engine uses seven, so a full cache drops the least
 /// recently used one that is not kept.
 const CACHE_ENTRIES: usize = 6;
@@ -114,6 +121,7 @@ struct Inner {
     drafter: Option<draft::Drafter>,
     /// Rows of the output head that get exact logits for each token (patch `0018-head-sketch`). 0: all rows.
     head_sketch_rows: i32,
+    live_prefix: Option<LivePrefix>,
 }
 
 // SAFETY: all access to the raw pointers goes through the Mutex in LlamaBackend.
@@ -277,7 +285,7 @@ impl LlamaBackend {
         } else {
             None
         };
-        let mut inner = Inner { model, ctx, threadpool, batch_pool, cache: HashMap::new(), uses: 0, think, think_end: None, batch_threads: opts.batch_threads.max(1), n_batch: 512, state_dir: opts.state_dir.clone(), model_key, template_bos: false, drafter: None, head_sketch_rows };
+        let mut inner = Inner { model, ctx, threadpool, batch_pool, cache: HashMap::new(), uses: 0, think, think_end: None, batch_threads: opts.batch_threads.max(1), n_batch: 512, state_dir: opts.state_dir.clone(), model_key, template_bos: false, drafter: None, head_sketch_rows, live_prefix: None };
         inner.template_bos = tmpl.contains("bos_token") && !unsafe { sys::llama_vocab_get_add_bos(inner.vocab()) };
         inner.think_end = inner.tokenize("</think>", false).ok().filter(|t| t.len() == 1).map(|t| t[0]);
         if opts.in_ram {
@@ -554,43 +562,72 @@ impl Inner {
         unsafe { sys::llama_head_extra_tokens(self.ctx, user_toks.as_ptr(), user_toks.len() as i32) };
         // A grammar can force a token that the first pass ranks low, so those prompts compute every row.
         unsafe { sys::ggml_cpu_set_head_sketch_rows(if p.grammar.is_some() { 0 } else { self.head_sketch_rows }) };
+        let prev_live = self.live_prefix.take();
         let mem = unsafe { sys::llama_get_memory(self.ctx) };
-        unsafe { sys::llama_memory_clear(mem, true) };
         // Only the answer prompt drafts: the other prompts write a few tokens, too few to pay for the feature copies.
         let drafting = p.keep_prefix && p.grammar.is_none() && budget.is_none() && self.drafter.is_some();
         let ctx = self.ctx;
         let draft_mem = self.drafter.as_mut().map(|d| {
             d.set_feeding(ctx, drafting);
-            let m = unsafe { sys::llama_get_memory(d.ctx) };
-            unsafe { sys::llama_memory_clear(m, true) };
-            m
+            unsafe { sys::llama_get_memory(d.ctx) }
         });
+        let clear = || unsafe {
+            sys::llama_memory_clear(mem, true);
+            if let Some(m) = draft_mem {
+                sys::llama_memory_clear(m, true);
+            }
+        };
         self.set_decoding(false);
 
         let t = Instant::now();
         self.uses += 1;
+        let mut live_tokens: Option<usize> = None;
         let suffix_toks = if let Some(rest) = head.strip_prefix(prefix.as_str()) {
-            let restored = match self.cache.get_mut(system.as_str()) {
-                Some(c) if !drafting || c.draft_state.is_some() => {
-                    let mut ok = unsafe { sys::llama_state_seq_set_data(self.ctx, c.state.as_ptr(), c.state.len(), 0) } > 0;
-                    if let (true, Some(d), Some(s)) = (drafting, &self.drafter, &c.draft_state) {
-                        ok &= unsafe { sys::llama_state_seq_set_data(d.ctx, s.as_ptr(), s.len(), 0) } > 0;
+            // Pure-attention models (MiniCPM + DSpark) can keep the live prefix via seq_rm instead of copying state.
+            // Hybrid/recurrent models (Ling) reject seq_rm and fall through to the cached state restore.
+            let kept = prev_live.filter(|live| live.system == system && (!drafting || live.drafted)).and_then(|live| {
+                let pos = live.tokens as i32;
+                let mut ok = unsafe { sys::llama_memory_seq_rm(mem, 0, pos, -1) }
+                    && unsafe { sys::llama_memory_seq_pos_max(mem, 0) } == pos - 1;
+                if let Some(m) = draft_mem {
+                    if drafting {
+                        ok &= unsafe { sys::llama_memory_seq_rm(m, 0, pos, -1) }
+                            && unsafe { sys::llama_memory_seq_pos_max(m, 0) } == pos - 1;
+                    } else {
+                        unsafe { sys::llama_memory_clear(m, true) };
                     }
-                    c.used = self.uses;
-                    c.keep |= p.keep_prefix;
-                    if ok { Some(c.tokens) } else { None }
                 }
-                _ => None,
+                if ok {
+                    if let Some(c) = self.cache.get_mut(system.as_str()) {
+                        c.used = self.uses;
+                        c.keep |= p.keep_prefix;
+                    }
+                    Some(live.tokens)
+                } else {
+                    None
+                }
+            });
+            let restored = match kept {
+                Some(n) => Some(n),
+                None => {
+                    clear();
+                    match self.cache.get_mut(system.as_str()) {
+                        Some(c) if !drafting || c.draft_state.is_some() => {
+                            let mut ok = unsafe { sys::llama_state_seq_set_data(self.ctx, c.state.as_ptr(), c.state.len(), 0) } > 0;
+                            if let (true, Some(d), Some(s)) = (drafting, &self.drafter, &c.draft_state) {
+                                ok &= unsafe { sys::llama_state_seq_set_data(d.ctx, s.as_ptr(), s.len(), 0) } > 0;
+                            }
+                            c.used = self.uses;
+                            c.keep |= p.keep_prefix;
+                            if ok { Some(c.tokens) } else { None }
+                        }
+                        _ => None,
+                    }
+                }
             };
             match restored {
                 Some(n) => st.cached_tokens = n as u32,
                 None => {
-                    let clear = || unsafe {
-                        sys::llama_memory_clear(mem, true);
-                        if let Some(m) = draft_mem {
-                            sys::llama_memory_clear(m, true);
-                        }
-                    };
                     clear();
                     let ptoks = self.tokenize(&prefix, true)?;
                     let file = self.state_dir.as_ref().filter(|_| p.keep_prefix).map(|d| d.join(self.state_name(&system)));
@@ -627,8 +664,10 @@ impl Inner {
                 }
             }
             st.prompt_tokens += st.cached_tokens;
+            live_tokens = Some(st.prompt_tokens as usize);
             [self.tokenize(rest, false)?, user_toks, self.tokenize(&tail, false)?].concat()
         } else {
+            clear();
             [self.tokenize(head, true)?, user_toks, self.tokenize(&tail, false)?].concat()
         };
         let n_ctx = unsafe { sys::llama_n_ctx(self.ctx) } as usize;
@@ -648,6 +687,9 @@ impl Inner {
             let result = self.write_drafted(smpl, p, &mut st, on_token);
             unsafe { sys::llama_sampler_free(smpl) };
             result?;
+            if let Some(tokens) = live_tokens {
+                self.live_prefix = Some(LivePrefix { system, tokens, drafted: true });
+            }
             st.decode_ms = t.elapsed().as_secs_f64() * 1000.0;
             return Ok(st);
         }
@@ -661,6 +703,7 @@ impl Inner {
         // Answer tokens since the reasoning last closed. A model that keeps reasoning after a forced close and
         // then writes its own "</think>" gets its full answer budget after that (the caller drops the text before it).
         let mut answer_tokens = 0u32;
+        let mut aborted = false;
         let result = (|| -> Result<()> {
             for _ in 0..p.max_tokens + 2 * budget.unwrap_or(0) {
                 if used + 1 >= n_ctx {
@@ -729,6 +772,7 @@ impl Inner {
                 let batch = unsafe { sys::llama_batch_get_one(one.as_mut_ptr(), 1) };
                 let rc = unsafe { sys::llama_decode(self.ctx, batch) };
                 if rc == DECODE_ABORTED {
+                    aborted = true;
                     return Ok(()); // cancelled
                 }
                 ensure!(rc == 0, "llama_decode failed ({rc})");
@@ -739,6 +783,11 @@ impl Inner {
         })();
         unsafe { sys::llama_sampler_free(smpl) };
         result?;
+        if !aborted
+            && let Some(tokens) = live_tokens
+        {
+            self.live_prefix = Some(LivePrefix { system, tokens, drafted: false });
+        }
         st.decode_ms = t.elapsed().as_secs_f64() * 1000.0;
         Ok(st)
     }

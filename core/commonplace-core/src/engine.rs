@@ -18,7 +18,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use regex::Regex;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -292,7 +292,7 @@ pub struct Engine {
     lib: RwLock<Arc<Library>>,
     enc: Option<QueryEncoder>,
     rr: Option<Reranker>,
-    reader: Option<Reader>,
+    reader: OnceLock<Option<Reader>>,
     llm: RwLock<Option<(ModelRole, Arc<dyn LlmBackend>)>>,
     /// The loaded model's defaults; set with the model.
     profile: RwLock<&'static ModelProfile>,
@@ -310,25 +310,24 @@ impl Engine {
         if needs_ort {
             crate::encoders::init_ort(cfg.ort_dylib.as_deref())?;
         }
-        // The reranker and the reader need nothing from the library, so they load while it opens.
-        let (lib, enc, rr, reader) = std::thread::scope(|s| -> Result<_> {
+        // The reranker needs nothing from the library, so it loads while it opens. The extractive reader loads on
+        // first use so startup does not pay its load time or RAM.
+        let (lib, enc, rr) = std::thread::scope(|s| -> Result<_> {
             let rr = s.spawn(|| cfg.ettin_dir.as_ref().map(|d| Reranker::load(d, &cfg.ettin_model, cfg.encoder_threads)).transpose());
-            let reader = s.spawn(|| cfg.reader_dir.as_ref().map(|d| Reader::load(d, &cfg.reader_model, cfg.encoder_threads)).transpose());
             let lib = Library::open(&cfg.library_dir);
             let enc = lib.as_ref().ok().and_then(|lib| {
                 let dims = lib.embedder.as_ref().map(|e| e.dims as usize).unwrap_or(512);
                 cfg.leaf_dir.as_ref().map(|d| QueryEncoder::load(d, &cfg.leaf_model, cfg.encoder_threads, dims))
             });
             let rr = rr.join().map_err(|_| anyhow::anyhow!("the reranker load panicked"))??;
-            let reader = reader.join().map_err(|_| anyhow::anyhow!("the reader load panicked"))??;
-            Ok((lib?, enc.transpose()?, rr, reader))
+            Ok((lib?, enc.transpose()?, rr))
         })?;
         Ok(Self {
             cfg,
             lib: RwLock::new(Arc::new(lib)),
             enc,
             rr,
-            reader,
+            reader: OnceLock::new(),
             llm: RwLock::new(None),
             profile: RwLock::new(&profiles::DEFAULT),
             loader,
@@ -336,6 +335,59 @@ impl Engine {
             recent: Mutex::new(VecDeque::new()),
             thermal: Mutex::new(None),
         })
+    }
+
+    fn reader(&self) -> Option<&Reader> {
+        self.reader
+            .get_or_init(|| {
+                self.cfg
+                    .reader_dir
+                    .as_deref()
+                    .and_then(|d| Reader::load(d, &self.cfg.reader_model, self.cfg.encoder_threads).inspect_err(|e| log::warn!("reader load failed: {e:#}")).ok())
+            })
+            .as_ref()
+    }
+
+    /// Stage 2b: extractive span in the top passages. Emits an updated card when a span passes agreement.
+    fn run_reader(&self, lib: &Library, query: &str, hits: &[Hit], mut card: Card, sink: &dyn EventSink) -> Option<(f64, Option<Card>)> {
+        let reader = self.reader()?;
+        let t = Instant::now();
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let mut best: Option<(crate::encoders::Span, &Hit)> = None;
+        for h in hits.iter().take(3) {
+            if sink.cancelled() {
+                return Some((ms(t), None));
+            }
+            if let Ok(Some(span)) = reader.read(query, &h.passage.text)
+                && best.as_ref().is_none_or(|b| span.margin > b.0.margin)
+            {
+                best = Some((span, h));
+            }
+        }
+        let elapsed = ms(t);
+        if sink.cancelled() {
+            return Some((elapsed, None));
+        }
+        // Agreement: the span must appear in two passages or in a Wikidata fact.
+        // One passage alone can name the wrong claimant ("John W. Starr" invented a light bulb too).
+        let agrees = |span: &str| {
+            let s = span.to_lowercase();
+            // A lone common word ("two") agrees with everything; a name or a number is specific.
+            let specific = span.chars().any(|c| c.is_uppercase() || c.is_ascii_digit());
+            specific
+                && (hits.iter().filter(|h| h.passage.text.to_lowercase().contains(&s)).count() >= 2
+                    || card.facts.iter().any(|f| f.value.to_lowercase().contains(&s)))
+        };
+        let updated = best.filter(|(s, _)| s.margin >= FEATURED_MIN_MARGIN && agrees(&s.text)).map(|(span, h)| {
+            let sentence = crate::text::sentences(&h.passage.text).into_iter().find(|s| s.contains(&span.text)).unwrap_or(&span.text).to_string();
+            if let Some(top) = card.top.as_mut().filter(|t| t.source.passage_id == h.pid && t.source.pack_id == lib.packs[h.pack as usize].manifest.pack_id && !t.from_cards) {
+                top.highlight = sentence.clone();
+            }
+            card.featured = Some(Featured { text: span.text, sentence, margin: span.margin, source: Self::source_ref(lib, h, 0) });
+            sink.event(Event::Card(card.clone()));
+            card
+        });
+        Some((elapsed, updated))
     }
 
     pub fn library(&self) -> Arc<Library> {
@@ -349,7 +401,7 @@ impl Engine {
         let lib = self.library();
         let s = self.settings.read().unwrap().clone();
         let route = route::route(&lib, query, self.rr.as_ref(), &[], &[]);
-        let retriever = Retriever { lib: &lib, enc: self.enc.as_ref(), rr: self.rr.as_ref(), s: &s.retrieval, scope: &[] };
+        let retriever = Retriever { lib: &lib, enc: self.enc.as_ref(), rr: self.rr.as_ref(), s: &s.retrieval, scope: &[], query_emb: None };
         let mut st = Default::default();
         let mut hits = match depth {
             Some(d) => retriever.candidate_dump(&route.query, &route.entities, d)?,
@@ -823,10 +875,10 @@ impl Engine {
         rec.intent = intent.to_string();
         let raw_query = route.query.clone();
         // A first question's answer prompt starts with the system prompt and the question: the backend can
-        // prefill them on its own chip while the search runs. Later turns add earlier exchanges in front.
+        // prefill them on its own chip while the search runs. Follow-ups do the same once their topic resolves.
         if let Some((_, l)) = llm.as_ref().filter(|_| req.history.is_empty() && !req.think) {
             let system = if s.how_to_steps && is_how_to(&req.query) { prompts::how_to_system(self.profile().lean).to_string() } else { prompts::synthesis_system(&lib.snapshot_date(), self.profile().lean) };
-            l.prepare(&system, &prompts::synthesis_user_prefix(&route.query), &GenParams::synthesis(s.max_answer_tokens));
+            l.prepare(&system, &prompts::synthesis_user_prefix(&route.query, &[]), &GenParams::synthesis(s.max_answer_tokens));
         }
         // Follow-ups without the rewrite step. A message that the follow-up head reads as needing the last turn
         // takes its topic, and its entities when the message names at most one thing; so does a comparison that
@@ -954,7 +1006,38 @@ impl Engine {
         route.complex |= route.compare;
         rec.complex = route.complex;
         rec.search_query = route.query.clone();
-        let retriever = Retriever { lib: &lib, enc: self.enc.as_ref(), rr: self.rr.as_ref(), s: &s.retrieval, scope: &req.packs };
+        // A follow-up searched with an earlier answer's sentence: the evidence windows and the answer read the
+        // earlier question and this one instead, so that sentence does not pull them back to the old answer.
+        let question = focus.unwrap_or_else(|| route.query.clone());
+        // A new how-to question in a running chat counts; a follow-up of the last answer keeps the general prompt.
+        let how_to = s.how_to_steps && !route.needs_rewrite && !inherit && is_how_to(&req.query);
+        let system = if how_to { prompts::how_to_system(self.profile().lean).to_string() } else { prompts::synthesis_system(&lib.snapshot_date(), self.profile().lean) };
+        // Keep the user's own words in front of the model; a rewritten question can drift.
+        let asked = if raw_query != question && !req.history.is_empty() { format!("{} ({question})", req.query.trim()) } else { question.clone() };
+        // The exchange the follow-up refers to, so it builds on it. Its citations point at another turn's sources.
+        // The answer's opening sentences, and any later one that shares a word with this message ("What did you
+        // mean by the evaporator?").
+        let asked_terms: HashSet<String> = crate::text::terms(&req.query).into_iter().collect();
+        let earlier_owned: Vec<(&str, String)> = req.history.get(referent).map_or_else(Vec::new, |t| {
+            let sents = claims(&t.answer);
+            let picked: Vec<&str> =
+                sents.iter().enumerate().filter(|(i, s)| *i < 2 || crate::text::terms(s).iter().any(|w| asked_terms.contains(w))).map(|(_, s)| s.as_str()).collect();
+            let mut turns: Vec<(&str, String)> = older.iter().map(|o| (o.query.as_str(), String::new())).collect();
+            turns.push((t.query.as_str(), trunc(&picked.join(" "), 500)));
+            turns
+        });
+        let earlier: Vec<(&str, &str)> = earlier_owned.iter().map(|(q, a)| (*q, a.as_str())).collect();
+        if let Some((_, l)) = llm.as_ref().filter(|_| !req.history.is_empty() && !req.think) {
+            l.prepare(&system, &prompts::synthesis_user_prefix(&asked, &earlier), &GenParams::synthesis(s.max_answer_tokens));
+        }
+        let retriever = Retriever {
+            lib: &lib,
+            enc: self.enc.as_ref(),
+            rr: self.rr.as_ref(),
+            s: &s.retrieval,
+            scope: &req.packs,
+            query_emb: emb.as_deref().map(|e| (raw_query.as_str(), e)),
+        };
         let ranked = retriever.ranked(&route.query, &route.entities, &mut rec.retrieval)?;
         // At most three passages per article, so one long article cannot crowd out the others. "Tell me more"
         // wants new facts: the passages the last turn showed only fill slots that no other passage can.
@@ -1005,37 +1088,10 @@ impl Engine {
         }
 
         // Stage 2b: featured snippet, the reader's answer span in the top passages.
-        // Only simple lookups: why/how and multi-part questions have no single span. The written answer
-        // still follows; skipping the LLM waits for a calibrated answerability check (gate G4).
+        // Only simple lookups: why/how and multi-part questions have no single span. When an LLM runs, the reader
+        // runs off the critical path in parallel with synthesis instead of blocking prefill.
         let mut card = card;
-        if let Some(reader) = self.reader.as_ref().filter(|_| !route.complex) {
-            let t = Instant::now();
-            let best = hits
-                .iter()
-                .take(3)
-                .filter_map(|h| reader.read(&route.query, &h.passage.text).ok().flatten().map(|s| (s, h)))
-                .max_by(|a, b| a.0.margin.total_cmp(&b.0.margin));
-            rec.reader_ms = Some(ms(t));
-            // Agreement: the span must appear in two passages or in a Wikidata fact.
-            // One passage alone can name the wrong claimant ("John W. Starr" invented a light bulb too).
-            let agrees = |span: &str| {
-                let s = span.to_lowercase();
-                // A lone common word ("two") agrees with everything; a name or a number is specific.
-                let specific = span.chars().any(|c| c.is_uppercase() || c.is_ascii_digit());
-                specific
-                    && (hits.iter().filter(|h| h.passage.text.to_lowercase().contains(&s)).count() >= 2
-                        || card.facts.iter().any(|f| f.value.to_lowercase().contains(&s)))
-            };
-            if let Some((span, h)) = best.filter(|(s, _)| s.margin >= FEATURED_MIN_MARGIN && agrees(&s.text)) {
-                rec.featured_margin = Some(span.margin);
-                let sentence = crate::text::sentences(&h.passage.text).into_iter().find(|s| s.contains(&span.text)).unwrap_or(&span.text).to_string();
-                if let Some(top) = card.top.as_mut().filter(|t| t.source.passage_id == h.pid && t.source.pack_id == lib.packs[h.pack as usize].manifest.pack_id && !t.from_cards) {
-                    top.highlight = sentence.clone();
-                }
-                card.featured = Some(Featured { text: span.text, sentence, margin: span.margin, source: Self::source_ref(&lib, h, 0) });
-                sink.event(Event::Card(card.clone()));
-            }
-        }
+        let reader_hits = (!route.complex && self.cfg.reader_dir.is_some()).then(|| hits.clone());
 
         // After the card: each chain the hop reranks costs ~18 ms on the Pixel.
         if let Some(rr) = self.rr.as_ref() {
@@ -1050,6 +1106,15 @@ impl Engine {
         }
 
         let Some((_, llm)) = llm.filter(|_| !sink.cancelled()) else {
+            if let Some(rh) = reader_hits.as_deref().filter(|_| !sink.cancelled())
+                && let Some((elapsed, updated)) = self.run_reader(&lib, &route.query, rh, card.clone(), sink)
+            {
+                rec.reader_ms = Some(elapsed);
+                if let Some(c) = updated {
+                    rec.featured_margin = c.featured.as_ref().map(|f| f.margin);
+                    card = c;
+                }
+            }
             let sources = hits.iter().enumerate().map(|(i, h)| Self::source_ref(&lib, h, i as u32 + 1)).collect();
             return Ok(finish(rec, vec![], sources, card));
         };
@@ -1122,9 +1187,6 @@ impl Engine {
                 kept <= 3 || h.rerank.is_none_or(|r| r >= best - gap)
             });
         }
-        // A follow-up searched with an earlier answer's sentence: the evidence windows and the answer read the
-        // earlier question and this one instead, so that sentence does not pull them back to the old answer.
-        let question = focus.unwrap_or_else(|| route.query.clone());
         if question != route.query {
             // The sentence scores belong to the search text; fall back to the word-overlap windows.
             hits.iter_mut().for_each(|h| h.sentence_scores = None);
@@ -1211,24 +1273,6 @@ impl Engine {
         rec.evidence = rendered.clone();
         rec.evidence_tokens = crate::text::approx_tokens(&rendered);
         ev.numbers.extend(crate::text::numbers(&lib.snapshot_date()));
-        // A new how-to question in a running chat counts; a follow-up of the last answer keeps the general prompt.
-        let how_to = s.how_to_steps && !route.needs_rewrite && !inherit && is_how_to(&req.query);
-        let system = if how_to { prompts::how_to_system(self.profile().lean).to_string() } else { prompts::synthesis_system(&lib.snapshot_date(), self.profile().lean) };
-        // Keep the user's own words in front of the model; a rewritten question can drift.
-        let asked = if raw_query != question && !req.history.is_empty() { format!("{} ({question})", req.query.trim()) } else { question.clone() };
-        // The exchange the follow-up refers to, so it builds on it. Its citations point at another turn's sources.
-        // The answer's opening sentences, and any later one that shares a word with this message ("What did you
-        // mean by the evaporator?").
-        let asked_terms: HashSet<String> = crate::text::terms(&req.query).into_iter().collect();
-        let earlier: Vec<(&str, String)> = req.history.get(referent).map_or_else(Vec::new, |t| {
-            let sents = claims(&t.answer);
-            let picked: Vec<&str> =
-                sents.iter().enumerate().filter(|(i, s)| *i < 2 || crate::text::terms(s).iter().any(|w| asked_terms.contains(w))).map(|(_, s)| s.as_str()).collect();
-            let mut turns: Vec<(&str, String)> = older.iter().map(|o| (o.query.as_str(), String::new())).collect();
-            turns.push((t.query.as_str(), trunc(&picked.join(" "), 500)));
-            turns
-        });
-        let earlier: Vec<(&str, &str)> = earlier.iter().map(|(q, a)| (*q, a.as_str())).collect();
         let user = prompts::synthesis_user(&rendered, &asked, &earlier);
         let n = ev.count();
         let mut params = GenParams::synthesis(s.max_answer_tokens);
@@ -1240,42 +1284,58 @@ impl Engine {
         let mut thought_done = !req.think;
         let mut closes = 0;
         let mut last_event: Option<Instant> = None;
-        let st: GenStats = llm.generate(&system, &user, &params, &mut |t| {
-            raw.push_str(t);
-            let (thought, answer) = split_thinking(&raw);
-            if !thought_done {
-                thought_done = raw.contains("</think>");
-                closes = raw.matches("</think>").count();
-                sink.event(Event::Thinking { text: thought.trim().to_string(), done: thought_done });
-                if thought_done {
-                    stage(&mut rec, Stage::Writing, String::new());
+        let (st, reader_out) = std::thread::scope(|sc| {
+            let reader_job = reader_hits.as_deref().map(|rh| {
+                let card_snap = card.clone();
+                sc.spawn(|| self.run_reader(&lib, &route.query, rh, card_snap, sink))
+            });
+            let st = llm.generate(&system, &user, &params, &mut |t| {
+                raw.push_str(t);
+                let (thought, answer) = split_thinking(&raw);
+                if !thought_done {
+                    thought_done = raw.contains("</think>");
+                    closes = raw.matches("</think>").count();
+                    sink.event(Event::Thinking { text: thought.trim().to_string(), done: thought_done });
+                    if thought_done {
+                        stage(&mut rec, Stage::Writing, String::new());
+                    }
+                    return !sink.cancelled();
                 }
-                return !sink.cancelled();
+                if req.think && raw.matches("</think>").count() > closes {
+                    // The model kept reasoning after the forced close: that text moves back to the reasoning.
+                    closes = raw.matches("</think>").count();
+                    sink.event(Event::Thinking { text: thought.trim().to_string(), done: true });
+                }
+                if answer.trim().is_empty() {
+                    return !sink.cancelled();
+                }
+                if first.is_none() {
+                    first = Some(ms(t0));
+                }
+                // A stray <think> after visible answer text is dropped by split_thinking; stop instead of burning tokens.
+                if !req.think && raw.contains("<think>") {
+                    return false;
+                }
+                // Each event carries the whole answer and redraws it, so send at most 10 a second; the done event follows.
+                if last_event.is_some_and(|t: Instant| t.elapsed().as_millis() < 100) {
+                    return !sink.cancelled();
+                }
+                last_event = Some(Instant::now());
+                let answer = tidy(answer);
+                sink.event(Event::Answer { segments: citations::check(strip_echo(&answer, &[&question, &raw_query]), n, &ev.numbers), raw: answer.clone(), done: false });
+                !sink.cancelled()
+            });
+            let reader_out = reader_job.and_then(|j| j.join().ok().flatten());
+            (st, reader_out)
+        });
+        let st: GenStats = st?;
+        if let Some((elapsed, updated)) = reader_out {
+            rec.reader_ms = Some(elapsed);
+            if let Some(c) = updated {
+                rec.featured_margin = c.featured.as_ref().map(|f| f.margin);
+                card = c;
             }
-            if req.think && raw.matches("</think>").count() > closes {
-                // The model kept reasoning after the forced close: that text moves back to the reasoning.
-                closes = raw.matches("</think>").count();
-                sink.event(Event::Thinking { text: thought.trim().to_string(), done: true });
-            }
-            if answer.trim().is_empty() {
-                return !sink.cancelled();
-            }
-            if first.is_none() {
-                first = Some(ms(t0));
-            }
-            // A stray <think> after visible answer text is dropped by split_thinking; stop instead of burning tokens.
-            if !req.think && raw.contains("<think>") {
-                return false;
-            }
-            // Each event carries the whole answer and redraws it, so send at most 10 a second; the done event follows.
-            if last_event.is_some_and(|t: Instant| t.elapsed().as_millis() < 100) {
-                return !sink.cancelled();
-            }
-            last_event = Some(Instant::now());
-            let answer = tidy(answer);
-            sink.event(Event::Answer { segments: citations::check(strip_echo(&answer, &[&question, &raw_query]), n, &ev.numbers), raw: answer.clone(), done: false });
-            !sink.cancelled()
-        })?;
+        }
         let mut text = tidy(split_thinking(&raw).1);
         if st.truncated {
             text = complete_part(&text).to_string();

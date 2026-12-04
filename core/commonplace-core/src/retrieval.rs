@@ -126,6 +126,8 @@ pub struct Retriever<'a> {
     pub s: &'a RetrievalSettings,
     /// Pack ids to search; empty means every pack.
     pub scope: &'a [String],
+    /// Precomputed query vector and the exact query text it encodes, so `search` does not run `enc` twice.
+    pub query_emb: Option<(&'a str, &'a [f32])>,
 }
 
 impl Retriever<'_> {
@@ -149,12 +151,19 @@ impl Retriever<'_> {
                     return Ok((vec![], 0.0, 0.0));
                 }
                 let t = Instant::now();
-                let q = enc.encode(query)?;
+                let owned;
+                let q: &[f32] = match self.query_emb {
+                    Some((cached, vec)) if cached == query => vec,
+                    _ => {
+                        owned = enc.encode(query)?;
+                        &owned
+                    }
+                };
                 let enc_ms = ms(t);
                 let t = Instant::now();
                 use rayon::prelude::*;
                 let packs: Vec<(u8, &crate::pack::dense::DenseIndex)> = self.lib.scoped(self.scope).filter_map(|(i, p)| p.dense.as_ref().map(|d| (i, d))).collect();
-                let r = packs.par_iter().map(|(i, d)| (*i, d.search(&q, d.lists_for(self.s.probe_codes).min(self.s.nprobe), self.s.hamming_k, self.s.dense_k))).collect();
+                let r = packs.par_iter().map(|(i, d)| (*i, d.search(q, d.lists_for(self.s.probe_codes).min(self.s.nprobe), self.s.hamming_k, self.s.dense_k))).collect();
                 Ok((r, enc_ms, ms(t)))
             });
             (sparse.join().unwrap(), dense.join().unwrap())

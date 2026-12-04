@@ -18,6 +18,8 @@ import com.google.ai.edge.litertlm.ResponseCallback
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.Session
 import com.google.ai.edge.litertlm.SessionConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingMode
 import com.google.ai.edge.litertlm.ThinkingConfig
 import uniffi.commonplace_ffi.CpException
 import uniffi.commonplace_ffi.ForeignLlm
@@ -62,6 +64,10 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         else -> "cpu"
     }
 
+    private fun speculativeConfig() = SpeculativeDecodingConfig(
+        mode = if (speculative && backendName == "npu") SpeculativeDecodingMode.ON else SpeculativeDecodingMode.OFF,
+    )
+
     private fun samplerConfig(temperature: Float, topP: Float) = SamplerConfig(
         topK = 40,
         topP = topP.toDouble(),
@@ -72,14 +78,27 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         if (engine != null) return
         // Process-wide flags, read when the engine is created. The benchmark gives the real token counts.
         ExperimentalFlags.enableBenchmark = true
-        // The NPU files carry the draft model: decode 19 → 27–31 tok/s on a Pixel 10 (docs/BENCHMARKS.md). GPU and CPU are unmeasured.
-        ExperimentalFlags.enableSpeculativeDecoding = speculative && backendName == "npu"
+        if (backendName == "npu") {
+            // LiteRT-LM 0.20 defaults handwritten NPU helpers off when a bundle lacks ExecutorMetadataProto (#4826).
+            ExperimentalFlags.enableNeonForNpuGreedySampling = true
+            ExperimentalFlags.useHwMaskingForNpu = true
+            ExperimentalFlags.useHwCacheUpdateForNpu = true
+            ExperimentalFlags.useHwPleForNpu = true
+        }
         val backend = when (backendName) {
             "npu" -> LiteBackend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)
             "gpu" -> LiteBackend.GPU()
             else -> LiteBackend.CPU()
         }
-        val e = Engine(EngineConfig(modelPath = modelPath, backend = backend, cacheDir = context.cacheDir.path))
+        val e = Engine(
+            EngineConfig(
+                modelPath = modelPath,
+                backend = backend,
+                cacheDir = context.cacheDir.path,
+                // The NPU files carry the draft model: decode 19 → 27–31 tok/s on a Pixel 10 (docs/BENCHMARKS.md).
+                speculativeDecodingConfig = speculativeConfig(),
+            ),
+        )
         try {
             e.initialize()
         } catch (t: Throwable) {
@@ -131,7 +150,7 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
 
     private fun sessionConfig(temperature: Float, topP: Float) = SessionConfig(
         samplerConfig = samplerConfig(temperature, topP),
-        enableSpeculativeDecoding = speculative && backendName == "npu",
+        speculativeDecodingConfig = speculativeConfig(),
     )
 
     /** Stop the running generate. It may have closed its conversation in this moment, so a failure here means nothing. */

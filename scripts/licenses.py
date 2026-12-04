@@ -121,6 +121,7 @@ def gradle_deps():
 ANDROID_LICENSE = {  # checked against each artifact's POM
     "androidx.": ("Apache-2.0", "The Android Open Source Project"),
     "com.google.ai.edge.litertlm": ("Apache-2.0", "Google LLC (https://github.com/google-ai-edge/LiteRT-LM)"),
+    "com.google.ai.edge.litert": ("Apache-2.0", "Google LLC (https://github.com/google-ai-edge/LiteRT)"),
     "com.microsoft.onnxruntime": ("MIT", "Microsoft Corporation (https://github.com/microsoft/onnxruntime)"),
     # The POM offers LGPL-2.1-or-later or Apache-2.0 at the user's choice.
     "net.java.dev.jna": ("Apache-2.0", "JNA contributors (https://github.com/java-native-access/jna); also offered under LGPL-2.1-or-later"),
@@ -234,10 +235,8 @@ def main():
     w("    Copyright (c) Microsoft Corporation  (https://github.com/microsoft/onnxruntime)")
     w("The Rust code links C code from some crates: Zstandard (BSD-3-Clause) and SQLite (public domain).")
     w("LiteRT-LM publishes the notices of its own dependencies in THIRD_PARTY_NOTICE.txt inside its Android library")
-    w("(https://github.com/google-ai-edge/LiteRT-LM).")
-    w("LiteRT Google Tensor dispatch library (libLiteRtDispatch_GoogleTensor.so)  Apache-2.0")
-    w("    Copyright Google LLC (https://github.com/google-ai-edge/LiteRT). Built for this app from commit")
-    w("    ca21dc99de51c76bdcc572afeea1dd937d3c9e5c without the Google-internal hooks target (docs/MODELS.md).")
+    w("(https://github.com/google-ai-edge/LiteRT-LM). The Google Tensor NPU dispatch library comes from")
+    w("com.google.ai.edge.litert:litert-npu-runtime-google-tensor (Apache-2.0, listed under Android libraries).")
     w("Phonon runtime (libptts_ffi.so, arm64 only)  MIT OR Apache-2.0  (used under MIT)")
     w("    Gradium (https://github.com/gradium-ai/xn-ptts), the crates ptts and ptts-ffi, built for this app from commit")
     w("    31e4e9f (docs/MODELS.md). Its Rust dependencies are in section 6.")

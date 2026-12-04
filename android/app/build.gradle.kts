@@ -45,8 +45,17 @@ android {
             useLegacyPackaging = true
         }
     }
-    // jniLibs is the Rust build's output (git-ignored); vendorLibs holds the prebuilt Tensor dispatch and Phonon libraries.
-    sourceSets["main"].jniLibs.srcDirs("src/main/jniLibs", "src/main/vendorLibs")
+    // jniLibs is the Rust build's output (git-ignored); vendorLibs holds the prebuilt Phonon library.
+    // The Tensor NPU dispatch library comes from litert-npu-runtime-google-tensor, so stage vendorLibs without the legacy copy.
+    sourceSets["main"].jniLibs.directories.add(layout.buildDirectory.dir("vendorLibs").get().asFile.path)
+}
+
+val stageVendorLibs = tasks.register<Sync>("stageVendorLibs") {
+    from("src/main/vendorLibs") { exclude("**/libLiteRtDispatch_GoogleTensor.so") }
+    into(layout.buildDirectory.dir("vendorLibs"))
+}
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
+    dependsOn(stageVendorLibs)
 }
 
 // The app must never gain network access. Fails the build if any
@@ -115,7 +124,12 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.10.2")
     implementation("net.java.dev.jna:jna:5.19.1@aar")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.30.0")
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.18.1")
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.0") {
+        // Commonplace imports models offline and ships no Play Services or Play AI Pack delivery.
+        exclude(group = "com.google.android.play")
+        exclude(group = "com.google.android.gms")
+    }
+    implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.4.1")
     // Voice input. Models load from files, so the downloader stack (OkHttp, WorkManager) is never used.
     implementation(files(slimMoonshine))
     implementation("androidx.appcompat:appcompat:1.6.1")

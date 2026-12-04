@@ -1204,6 +1204,21 @@ impl Engine {
         if let Some(u) = unit_line {
             ev.add_computed(u);
         }
+        // High-confidence abstention gate: drop mismatched passages (e.g. a lookalike drug) before synthesis
+        // so small models cannot attribute them to an out-of-corpus subject.
+        if req.history.is_empty() && !ev.sources.is_empty() && ev.computed.is_empty() {
+            let mut ev_text = String::new();
+            for src in &ev.sources {
+                ev_text.push_str(&src.hit.article.title);
+                ev_text.push(' ');
+                ev_text.push_str(&src.shown);
+                ev_text.push(' ');
+            }
+            if crate::retrieval::should_drop_evidence(&question, &rec.retrieval.rerank_top, intent, route.entities.len(), &ev_text) {
+                ev.sources.clear();
+                ev.wikidata.clear();
+            }
+        }
         // The user's own numbers ("walking 5 km an hour") are known, to the compute check and the answer check.
         ev.numbers.extend(crate::text::numbers(&req.query));
         ev.numbers.extend(crate::text::numbers(&question));

@@ -434,3 +434,94 @@ impl PackCal {
         }
     }
 }
+
+/// Logistic abstention head over rerank logits, intent, and deterministic subject coverage
+/// (`pipeline/commonplace_pipeline/abstention_head.py`).
+#[derive(serde::Deserialize)]
+struct AbstentionHead {
+    threshold: f32,
+    intents: Vec<String>,
+    mu: Vec<f32>,
+    sd: Vec<f32>,
+    w: Vec<f32>,
+    b: f32,
+}
+
+static ABSTENTION_HEAD: std::sync::LazyLock<AbstentionHead> =
+    std::sync::LazyLock::new(|| serde_json::from_str(include_str!("abstention_head.json")).expect("abstention_head.json"));
+
+fn coverage_feats(query: &str, ev_text: &str) -> [f32; 5] {
+    let ev_low = ev_text.to_ascii_lowercase();
+    let bytes = query.as_bytes();
+    let mut raw_words: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'\'' || bytes[i] == b'-') {
+                i += 1;
+            }
+            raw_words.push(&query[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    let caps: Vec<&str> = raw_words.iter().skip(1).copied().filter(|w| w.len() >= 3 && w.bytes().any(|b| b.is_ascii_uppercase())).collect();
+    let (cap_cov, cap_all) = if caps.is_empty() {
+        (1.0, 1.0)
+    } else {
+        let hits = caps.iter().filter(|w| ev_low.contains(&w.to_ascii_lowercase())).count();
+        (hits as f32 / caps.len() as f32, if hits == caps.len() { 1.0 } else { 0.0 })
+    };
+
+    let alpha: Vec<&str> = query.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphabetic())).collect();
+    let longest = alpha.iter().copied().fold("", |best, w| if w.len() > best.len() { w } else { best });
+    let long_hit = if longest.is_empty() || ev_low.contains(&longest.to_ascii_lowercase()) { 1.0 } else { 0.0 };
+
+    let longs: Vec<&str> = alpha.iter().copied().filter(|w| w.len() >= 5).collect();
+    let tok_cov = if longs.is_empty() {
+        1.0
+    } else {
+        longs.iter().filter(|w| ev_low.contains(&w.to_ascii_lowercase())).count() as f32 / longs.len() as f32
+    };
+
+    let years: Vec<&str> = query
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() == 4 && w.bytes().all(|b| b.is_ascii_digit()) && (w.starts_with("18") || w.starts_with("19") || w.starts_with("20")))
+        .collect();
+    let year_hit = if years.is_empty() {
+        1.0
+    } else {
+        years.iter().filter(|y| ev_low.contains(*y)).count() as f32 / years.len() as f32
+    };
+
+    [cap_cov, cap_all, long_hit, tok_cov, year_hit]
+}
+
+/// Probability that the retrieved evidence lacks the asked subject or cannot answer `query`.
+pub fn abstention_prob(query: &str, rerank_top: &[f32], intent: &str, n_entities: usize, ev_text: &str) -> f32 {
+    let h = &*ABSTENTION_HEAD;
+    let mut t = [-12.0f32; 5];
+    for (slot, &v) in t.iter_mut().zip(rerank_top.iter()) {
+        *slot = v;
+    }
+    let mean = t.iter().sum::<f32>() / 5.0;
+    let std = (t.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / 5.0).sqrt();
+    let mut f = Vec::with_capacity(16);
+    f.extend_from_slice(&[t[0], t[1], t[0] - t[1], t[0] - t[4], mean, std, if n_entities > 0 { 1.0 } else { 0.0 }]);
+    for lab in &h.intents {
+        f.push(if intent == lab { 1.0 } else { 0.0 });
+    }
+    f.extend_from_slice(&coverage_feats(query, ev_text));
+    if f.len() != h.w.len() {
+        return 0.0;
+    }
+    let z: f32 = f.iter().enumerate().map(|(j, &x)| ((x - h.mu[j]) / h.sd[j]) * h.w[j]).sum::<f32>() + h.b;
+    1.0 / (1.0 + (-z.clamp(-30.0, 30.0)).exp())
+}
+
+/// True when the abstention head flags the evidence as mismatched or missing the asked subject.
+pub fn should_drop_evidence(query: &str, rerank_top: &[f32], intent: &str, n_entities: usize, ev_text: &str) -> bool {
+    abstention_prob(query, rerank_top, intent, n_entities, ev_text) >= ABSTENTION_HEAD.threshold
+}

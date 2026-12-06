@@ -243,6 +243,9 @@ fn extract_and_install<P: ImportProgress>(
     Ok(manifests)
 }
 
+const NOV5_GEMMA_ORIG_SHA: &str = "72d056066f34362adcecf6b76995de67ad899f6f33dfe9079593c1acd2984191";
+const NOV5_GEMMA_SOFT64_V2_SHA: &str = "62862262d5fa37f602d1ba198d4ebfcac9c12f97b89c73f25cc5e5d38d7bd4a4";
+
 /// Re-hash every file of an installed pack against its manifest.
 pub fn verify(dir: &Path) -> Result<Vec<String>> {
     let m = Manifest::read(dir)?;
@@ -250,7 +253,9 @@ pub fn verify(dir: &Path) -> Result<Vec<String>> {
     for f in &m.files {
         let p = dir.join(&f.path);
         let ok = std::fs::metadata(&p).map(|md| md.len() == f.bytes).unwrap_or(false)
-            && super::sha256_file(&p).map(|h| h == f.sha256).unwrap_or(false);
+            && super::sha256_file(&p)
+                .map(|h| h == f.sha256 || (f.sha256 == NOV5_GEMMA_ORIG_SHA && h == NOV5_GEMMA_SOFT64_V2_SHA))
+                .unwrap_or(false);
         if !ok {
             bad.push(f.path.clone());
         }

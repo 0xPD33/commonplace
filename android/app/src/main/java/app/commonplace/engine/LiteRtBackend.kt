@@ -57,11 +57,19 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
     private var systemEnd = ""
     private var userStart = ""
     private var userEnd = ""
+    private var softPromptPrefix: String? = null
     private val name = File(modelPath).name
     private val backendName = when {
         name.contains("_Google_Tensor_") -> "npu"
         name.contains("-gpu") -> "gpu"
         else -> "cpu"
+    }
+
+    private fun effectiveSystem(system: String): String {
+        val prefix = softPromptPrefix ?: return system
+        if (!system.startsWith(SYNTHESIS_PREFIX)) return system
+        val date = SNAPSHOT_RE.find(system)?.groupValues?.get(1)
+        return if (date != null) "$prefix\nSnapshot: $date." else prefix
     }
 
     private fun speculativeConfig() = SpeculativeDecodingConfig(
@@ -79,6 +87,7 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         // Process-wide flags, read when the engine is created. The benchmark gives the real token counts.
         ExperimentalFlags.enableBenchmark = true
         if (backendName == "npu") {
+            softPromptPrefix = SoftPromptPatch.ensureApplied(context, modelPath)
             // LiteRT-LM 0.20 defaults handwritten NPU helpers off when a bundle lacks ExecutorMetadataProto (#4826).
             ExperimentalFlags.enableNeonForNpuGreedySampling = true
             ExperimentalFlags.useHwMaskingForNpu = true
@@ -124,8 +133,9 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         // This call has no error result, so an exception would panic in the core. Without it, generate only takes longer.
         try {
             discardPrepared()
+            val sys = effectiveSystem(system)
             val session = e.createSession(sessionConfig(temperature, topP))
-            val text = systemStart + system.trim() + systemEnd + userStart + userPrefix
+            val text = systemStart + sys.trim() + systemEnd + userStart + userPrefix
             lateinit var p: Prepared
             val thread = Thread {
                 val t = System.nanoTime()
@@ -133,7 +143,7 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
                 p.prefillMs = (System.nanoTime() - t) / 1e6
                 Log.i(TAG, "prepare: prefilled ${text.length} chars in ${p.prefillMs.toInt()} ms")
             }
-            p = Prepared(system, userPrefix, session, thread)
+            p = Prepared(sys, userPrefix, session, thread)
             prepared = p
             thread.start()
         } catch (t: Throwable) {
@@ -184,19 +194,20 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         sink: TokenSink,
     ): GenStatsRecord = synchronized(lock) {
         val e = engine ?: throw CpException.Failed("LiteRT-LM engine is not initialized")
+        val sys = effectiveSystem(system)
         cancelRequested = false
         val p = prepared
         if (p != null) {
             prepared = null
             p.thread.join()
-            if (p.error == null && thinkBudget == null && !jsonOnly && p.system == system && user.startsWith(p.prefix)) {
+            if (p.error == null && thinkBudget == null && !jsonOnly && p.system == sys && user.startsWith(p.prefix)) {
                 return@synchronized resume(p, p.session, user.substring(p.prefix.length), maxTokens, sink)
             }
             p.error?.let { Log.w(TAG, "prepare failed", it) }
             p.session.close()
         }
         val cfg = ConversationConfig(
-            systemInstruction = Contents.of(system),
+            systemInstruction = Contents.of(sys),
             samplerConfig = samplerConfig(temperature, topP),
             // Gemma 4 writes its reasoning as <|channel>thought … <channel|>; LiteRT moves it into Message.channels.
             channels = listOf(Channel("thought", "<|channel>thought", "<channel|>")),
@@ -285,7 +296,7 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         val firstAt = if (first == 0L) end else first
         GenStatsRecord(
             // Without the benchmark, estimate the prompt from characters and count one token per message.
-            promptTokens = bench?.lastPrefillTokenCount?.toUInt() ?: ((system.length + user.length) / 4).toUInt(),
+            promptTokens = bench?.lastPrefillTokenCount?.toUInt() ?: ((sys.length + user.length) / 4).toUInt(),
             genTokens = bench?.lastDecodeTokenCount?.toUInt() ?: tokens,
             prefillMs = (firstAt - start) / 1e6,
             decodeMs = (end - firstAt) / 1e6,
@@ -418,6 +429,8 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
         const val TAG = "LiteRtBackend"
         const val MARK = "@@COMMONPLACE@@"
         const val USER_MARK = "@@COMMONPLACE_USER@@"
+        const val SYNTHESIS_PREFIX = "You are Commonplace, an offline research assistant running entirely on this phone."
+        val SNAPSHOT_RE = Regex("""The library is a snapshot from ([^.\n]+)\.""")
         const val MAX_EMPTY_TAIL_CHUNKS = 8
         const val THOUGHT_OPEN = "<|channel>thought"
         const val THOUGHT_CLOSE = "<channel|>"

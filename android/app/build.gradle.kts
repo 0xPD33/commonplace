@@ -41,12 +41,15 @@ android {
     }
     packaging {
         // LiteRT-LM loads libLiteRtDispatch_GoogleTensor.so by path from the native library directory.
+        // Prefer our slim #4831 liblitertlm_jni.so in vendorLibs over the Maven AAR's arm64 copy.
         jniLibs {
             useLegacyPackaging = true
+            pickFirsts.add("lib/arm64-v8a/liblitertlm_jni.so")
         }
     }
-    // jniLibs is the Rust build's output (git-ignored); vendorLibs holds the prebuilt Phonon library.
-    // The Tensor NPU dispatch library comes from litert-npu-runtime-google-tensor, so stage vendorLibs without the legacy copy.
+    // jniLibs is the Rust build's output (git-ignored); vendorLibs holds prebuilt arm64 native libraries
+    // (Phonon and the #4831 LiteRT-LM JNI library). The Tensor NPU dispatch library comes from
+    // litert-npu-runtime-google-tensor, so stage vendorLibs without the legacy copy.
     sourceSets["main"].jniLibs.directories.add(layout.buildDirectory.dir("vendorLibs").get().asFile.path)
 }
 

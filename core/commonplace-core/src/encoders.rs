@@ -15,6 +15,8 @@ const QUERY_MAX_TOKENS: usize = 128;
 const DOC_MAX_TOKENS: usize = 512;
 const DOC_BATCH: usize = 8;
 const RERANK_MAX_TOKENS: usize = 256;
+/// Truncation length when `sentence_head` is off (Gemma NPU, MiniCPM): 1.79x faster rerank with -0.004 R@8.
+const RERANK_SHORT_MAX_TOKENS: usize = 160;
 
 static ORT_INIT: Once = Once::new();
 
@@ -333,6 +335,7 @@ pub type SpanScores = Vec<Vec<Option<f32>>>;
 pub struct Reranker {
     session: Mutex<Session>,
     tok: Tokenizer,
+    tok_short: Tokenizer,
     head: RerankHead,
     pub batch: usize,
 }
@@ -340,12 +343,6 @@ pub struct Reranker {
 impl Reranker {
     pub fn load(dir: &Path, model: &str, threads: usize) -> Result<Self> {
         let mut tok = tokenizer(dir)?;
-        tok.with_truncation(Some(TruncationParams {
-            max_length: RERANK_MAX_TOKENS,
-            strategy: TruncationStrategy::OnlySecond,
-            ..Default::default()
-        }))
-        .map_err(|e| anyhow!("{e}"))?;
         let pad_id = tok.token_to_id("[PAD]").unwrap_or(50283);
         tok.with_padding(Some(PaddingParams {
             strategy: PaddingStrategy::BatchLongest,
@@ -353,7 +350,21 @@ impl Reranker {
             pad_token: "[PAD]".into(),
             ..Default::default()
         }));
-        Ok(Self { session: Mutex::new(session(&dir.join(model), threads)?), tok, head: RerankHead::load(dir)?, batch: 8 })
+        let mut tok_short = tok.clone();
+        tok.with_truncation(Some(TruncationParams {
+            max_length: RERANK_MAX_TOKENS,
+            strategy: TruncationStrategy::OnlySecond,
+            ..Default::default()
+        }))
+        .map_err(|e| anyhow!("{e}"))?;
+        tok_short
+            .with_truncation(Some(TruncationParams {
+                max_length: RERANK_SHORT_MAX_TOKENS,
+                strategy: TruncationStrategy::OnlySecond,
+                ..Default::default()
+            }))
+            .map_err(|e| anyhow!("{e}"))?;
+        Ok(Self { session: Mutex::new(session(&dir.join(model), threads)?), tok, tok_short, head: RerankHead::load(dir)?, batch: 8 })
     }
 
     /// Relevance logits for (query, doc) pairs, in input order. Each batch holds pairs of similar length,
@@ -366,7 +377,8 @@ impl Reranker {
     /// empty `spans` scores none). A span that the 256-token cut left without tokens gets `None`.
     pub fn score_spans(&self, query: &str, docs: &[String], spans: &[Vec<(usize, usize)>]) -> Result<(Vec<f32>, SpanScores)> {
         let pairs: Vec<(String, String)> = docs.iter().map(|d| (query.to_string(), d.clone())).collect();
-        let encs = self.tok.encode_batch(pairs, true).map_err(|e| anyhow!("{e}"))?;
+        let tok = if spans.is_empty() { &self.tok_short } else { &self.tok };
+        let encs = tok.encode_batch(pairs, true).map_err(|e| anyhow!("{e}"))?;
         // Padding is on the right, so the first `len` tokens of a padded pair are the pair itself.
         let lens: Vec<usize> = encs.iter().map(|e| e.get_attention_mask().iter().filter(|&&m| m != 0).count()).collect();
         let mut order: Vec<usize> = (0..docs.len()).collect();

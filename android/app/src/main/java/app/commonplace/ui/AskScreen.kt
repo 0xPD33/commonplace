@@ -25,6 +25,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -47,6 +49,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -78,7 +81,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -99,6 +101,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
@@ -113,9 +116,11 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -171,7 +176,8 @@ fun AskScreen(
     LaunchedEffect(packs.snackbar) { packs.snackbar?.let { snack.showSnackbar(it); packs.snackbar = null } }
     val catalog = remember { loadCatalog(app) }
     val picker = rememberLauncherForActivityResult(PickFromDownloads()) { packs.importUris(it, catalog) }
-    val scroll = TopAppBarDefaults.pinnedScrollBehavior()
+    // The bar leaves while the user scrolls down an answer and comes back on a scroll up.
+    val scroll = TopAppBarDefaults.enterAlwaysScrollBehavior()
     val inputFocus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -354,9 +360,9 @@ private fun Welcome(
         Modifier.fillMaxSize().padding(pad).verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 16.dp).testTag("welcome"),
     ) {
         WelcomeHead()
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(12.dp))
         OfflineBadge(onOffline, Modifier.riseIn("welcome_badge", delayMs = 140))
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(12.dp))
         AnimatedVisibility(import.running) {
             Column {
                 ImportProgress(import)
@@ -364,19 +370,14 @@ private fun Welcome(
             }
         }
         val passages = lib.packs.sumOf { it.passages.toLong() }.toULong()
-        val names = lib.packs.joinToString(", ") { it.title }
-        Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerLow, border = hairline(), modifier = Modifier.fillMaxWidth().riseIn("welcome_library", delayMs = 210)) {
-            Column(Modifier.padding(16.dp)) {
-                SectionLabel("Your library")
-                Spacer(Modifier.height(6.dp))
-                Text(names, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(
-                    "${count(passages)} passages · snapshot ${lib.snapshotDate}${if (lib.hasWikidata) " · Wikidata facts" else ""}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
+        Text(
+            "${if (lib.packs.size == 1) "1 pack" else "${lib.packs.size} packs"} · ${count(passages)} passages · snapshot ${lib.snapshotDate}${if (lib.hasWikidata) " · Wikidata facts" else ""}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.riseIn("welcome_library", delayMs = 210),
+        )
         val recent = loaded ?: return@Column
         if (recent.isNotEmpty()) {
             Spacer(Modifier.height(24.dp))
@@ -421,15 +422,8 @@ private fun QuestionRows(rows: List<Pair<String, () -> Unit>>, icon: ImageVector
 /** The heading of the welcome page. It also shows while the library opens, so it rises in only once. */
 @Composable
 private fun WelcomeHead() {
-    Spacer(Modifier.height(24.dp))
-    Text("What would you\nlike to know?", style = MaterialTheme.typography.displaySmall, modifier = Modifier.riseIn("welcome_title"))
-    Spacer(Modifier.height(12.dp))
-    Text(
-        "Answers come from the library on this phone, with sources you can open and check.",
-        style = MaterialTheme.typography.bodyLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.riseIn("welcome_lede", delayMs = 70),
-    )
+    Spacer(Modifier.height(8.dp))
+    Text("What would you like to know?", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.riseIn("welcome_title"))
 }
 
 /** The first seconds of a cold start: the welcome heading at once, and a note while the packs open. */
@@ -573,17 +567,18 @@ private fun Conversation(
     // Follow the streaming answer while the user stays at the bottom; a scroll up pauses it.
     var follow by remember { mutableStateOf(true) }
     LaunchedEffect(list) {
-        snapshotFlow { list.isScrollInProgress }.collect { scrolling -> if (!scrolling) follow = !list.canScrollForward }
+        // The end of a scroll decides whether to follow. Then each growth of a streaming answer pins the list to its end.
+        var wasScrolling = true
+        snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (scrolling, more) ->
+            if (wasScrolling && !scrolling) follow = !more
+            else if (!scrolling && more && follow && vm.busy) list.scrollToItem(vm.turns.lastIndex, Int.MAX_VALUE / 2)
+            wasScrolling = scrolling
+        }
     }
     LaunchedEffect(vm.turns.lastOrNull()?.id) {
         if (vm.turns.isNotEmpty()) {
             follow = true
             list.animateScrollToItem(vm.turns.size - 1)
-        }
-    }
-    LaunchedEffect(Unit) {
-        snapshotFlow { vm.turns.lastOrNull()?.let { listOf(it.segments, it.sources.size, it.done, it.card, it.thought.length) } }.collect {
-            if (vm.turns.isNotEmpty() && follow && !list.isScrollInProgress) list.scrollToItem(vm.turns.size - 1, Int.MAX_VALUE / 2)
         }
     }
     val haptic = LocalHapticFeedback.current
@@ -646,6 +641,7 @@ private fun Conversation(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AskBar(
     value: String,
@@ -702,74 +698,91 @@ private fun AskBar(
             )
         }
         Row(
-            Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 12.dp, vertical = 10.dp),
+            Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // A draft set from outside (a chip, the voice transcript) puts the cursor after it.
             var field by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
             if (field.text != value) field = TextFieldValue(value, TextRange(value.length))
-            TextField(
+            // The Material field cannot go below 56 dp, so the same decoration goes on a plain field with less padding.
+            val inputStyle = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp)
+            val interaction = remember { MutableInteractionSource() }
+            BasicTextField(
                 value = field,
                 onValueChange = {
                     field = it
                     onValue(it.text)
                 },
-                placeholder = {
-                    Text(
-                        when {
-                            listening -> "Listening…"
-                            voiceError != null -> "Voice input failed: $voiceError"
-                            else -> "Ask a question…"
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                // Think and the mic live inside the box, so the bar has one height: the field's and the send button's.
-                leadingIcon = {
-                    ThinkToggle(thinking) {
-                        haptic.performHapticFeedback(if (it) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff)
-                        hint = if (it) "Think is on: the model reasons before it answers. Slower, often better for why and how questions." else "Think is off: quick answers."
-                        hintCount++
-                        onToggleThink()
-                    }
-                },
-                trailingIcon = if (onMic != null && !busy) {
-                    {
-                        IconToggleButton(checked = listening, onCheckedChange = { onMic() }, modifier = Modifier.testTag("mic_toggle")) {
-                            Icon(
-                                if (listening) Icons.Outlined.MicOff else Icons.Outlined.Mic,
-                                if (listening) "Stop listening" else "Speak your question",
-                                tint = if (listening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    }
-                } else null,
                 readOnly = listening, // the transcript rewrites the field until the user taps stop
-                modifier = Modifier.weight(1f).focusRequester(focus).testTag("ask_input"),
-                shape = RoundedCornerShape(28.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp).focusRequester(focus).testTag("ask_input"),
+                textStyle = inputStyle.copy(color = MaterialTheme.colorScheme.onSurface),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 maxLines = 4,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { onSend() }),
-                colors = TextFieldDefaults.colors(
-                    focusedIndicatorColor = Color.Transparent,
-                    unfocusedIndicatorColor = Color.Transparent,
-                    disabledIndicatorColor = Color.Transparent,
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                ),
-            )
+                interactionSource = interaction,
+            ) { inner ->
+                TextFieldDefaults.DecorationBox(
+                    value = field.text,
+                    innerTextField = inner,
+                    enabled = true,
+                    singleLine = false,
+                    visualTransformation = VisualTransformation.None,
+                    interactionSource = interaction,
+                    placeholder = {
+                        Text(
+                            when {
+                                listening -> "Listening…"
+                                voiceError != null -> "Voice input failed: $voiceError"
+                                else -> "Ask a question…"
+                            },
+                            style = inputStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    // Think and the mic live inside the box, so the bar has one height: the field's and the send button's.
+                    leadingIcon = {
+                        ThinkToggle(thinking) {
+                            haptic.performHapticFeedback(if (it) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff)
+                            hint = if (it) "Think is on: the model reasons before it answers. Slower, often better for why and how questions." else "Think is off: quick answers."
+                            hintCount++
+                            onToggleThink()
+                        }
+                    },
+                    trailingIcon = if (onMic != null && !busy) {
+                        {
+                            IconToggleButton(checked = listening, onCheckedChange = { onMic() }, modifier = Modifier.testTag("mic_toggle")) {
+                                Icon(
+                                    if (listening) Icons.Outlined.MicOff else Icons.Outlined.Mic,
+                                    if (listening) "Stop listening" else "Speak your question",
+                                    tint = if (listening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    } else null,
+                    shape = RoundedCornerShape(24.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent,
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ),
+                    contentPadding = TextFieldDefaults.contentPaddingWithoutLabel(top = 12.dp, bottom = 12.dp),
+                )
+            }
             Spacer(Modifier.width(8.dp))
-            // 60 dp: the one-line field, a 28 sp line plus 16 dp above and below.
+            // 48 dp: the one-line field, a 24 sp line plus 12 dp above and below.
             AnimatedContent(
                 busy,
                 transitionSpec = { (fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.8f)) togetherWith (fadeOut(tween(90)) + scaleOut(tween(90), targetScale = 0.8f)) },
                 label = "send_stop",
             ) { working ->
                 if (working) {
-                    FilledIconButton(onClick = onStop, modifier = Modifier.size(60.dp).testTag("ask_stop")) { Icon(Icons.Outlined.Stop, "Stop") }
+                    FilledIconButton(onClick = onStop, modifier = Modifier.size(48.dp).testTag("ask_stop")) { Icon(Icons.Outlined.Stop, "Stop") }
                 } else {
-                    FilledIconButton(onClick = onSend, enabled = value.isNotBlank() && !listening && !tooLong, modifier = Modifier.size(60.dp).testTag("ask_send")) {
+                    FilledIconButton(onClick = onSend, enabled = value.isNotBlank() && !listening && !tooLong, modifier = Modifier.size(48.dp).testTag("ask_send")) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowForward, "Ask")
                     }
                 }

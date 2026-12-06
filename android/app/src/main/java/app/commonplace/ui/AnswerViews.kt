@@ -19,6 +19,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.expandVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -121,8 +122,10 @@ fun TurnView(
 ) {
     // A citation count is a deterministic fact: a finished answer with none did not use the library.
     val citesNone = turn.done && turn.error == null && !turn.stopped && !turn.searchOnly && turn.kind == TurnKind.QUESTION &&
-        turn.segments.isNotEmpty() && turn.segments.none { it is AnswerSegment.Cite }
-    Column(modifier.fillMaxWidth().animateContentSize().testTag("turn")) {
+        turn.hasAnswer && turn.cited.isEmpty()
+    // Streamed text grows line by line. An animated size would clip each new line and trail behind it.
+    val streaming = turn.answering && turn.hasAnswer
+    Column(modifier.fillMaxWidth().then(if (streaming) Modifier else Modifier.animateContentSize()).testTag("turn")) {
         Row(verticalAlignment = Alignment.Top) {
             if (turn.think) {
                 Icon(Icons.Outlined.Psychology, "Asked with Think", tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.padding(top = 6.dp, end = 8.dp).size(22.dp))
@@ -137,7 +140,7 @@ fun TurnView(
         val card = turn.card
         AnimatedVisibility(visible = card != null, enter = fadeIn() + expandVertically()) {
             // The card is what there is to read during the wait; the first word of an answer folds it away.
-            if (card != null) EvidenceCard(card, onOpen, foldable = !turn.searchOnly && turn.segments.isNotEmpty() && turn.error == null, closest = citesNone, sweepKey = if (turn.restored) null else "card-${turn.id}")
+            if (card != null) EvidenceCard(card, onOpen, foldable = !turn.searchOnly && turn.hasAnswer && turn.error == null, closest = citesNone, sweepKey = if (turn.restored) null else "card-${turn.id}")
         }
 
         val err = turn.error
@@ -151,12 +154,12 @@ fun TurnView(
             InfoNote("$why, so this shows search results only. Add a model pack in Library for written answers.")
         } else if (!turn.searchOnly && card != null) {
             Spacer(Modifier.height(18.dp))
-            if (turn.think && turn.thought.isNotEmpty()) {
+            if (turn.think && turn.hasThought) {
                 ThoughtBlock(turn)
                 Spacer(Modifier.height(14.dp))
             }
             // The rule runs while the model reads; it fills up and fades as the first word arrives.
-            val reading = turn.segments.isEmpty() && turn.answering && turn.thought.isEmpty()
+            val reading = !turn.hasAnswer && turn.answering && !turn.hasThought
             AnimatedVisibility(
                 visible = reading,
                 enter = fadeIn(tween(200)),
@@ -164,10 +167,10 @@ fun TurnView(
             ) {
                 ReadingRule(finishing = transition.targetState == EnterExitState.PostExit)
             }
-            if (turn.segments.isNotEmpty() || !turn.answering) {
+            if (turn.hasAnswer || !turn.answering) {
                 AnswerText(turn, onOpen, Modifier.riseIn("answer-${turn.id}", rise = 8.dp, enabled = !turn.restored))
             }
-            if (turn.segments.any { it is AnswerSegment.Unverified }) {
+            if (turn.doubted) {
                 Spacer(Modifier.height(10.dp))
                 UnverifiedLegend()
             }
@@ -177,11 +180,11 @@ fun TurnView(
         }
 
         // A finished answer shows the sources it cites first, in the order it cites them. The numbers stay.
-        val cited = if (turn.done) turn.segments.filterIsInstance<AnswerSegment.Cite>().map { it.n }.distinct() else emptyList()
+        val cited = if (turn.done) turn.cited else emptyList()
         val sources = turn.sources.ifEmpty { card?.sources ?: emptyList() }
             .sortedBy { s -> cited.indexOf(s.n).takeIf { turn.sources.isNotEmpty() && it >= 0 } ?: Int.MAX_VALUE }
         // While the words stream, the row stays away: under the growing text it would slide down with each line.
-        val showSources = sources.isNotEmpty() && (turn.done || (turn.sources.isNotEmpty() && turn.segments.isEmpty()))
+        val showSources = sources.isNotEmpty() && (turn.done || (turn.sources.isNotEmpty() && !turn.hasAnswer))
         AnimatedVisibility(showSources, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
             Column {
                 Spacer(Modifier.height(18.dp))
@@ -221,9 +224,9 @@ private fun StageLine(turn: Turn, showTimings: Boolean) {
         turn.stopped -> StageMark.Stopped to "Stopped"
         turn.error == null && turn.kind != TurnKind.CHAT -> {
             val read = turn.sources.size.takeIf { it > 0 } ?: turn.card?.sources?.size ?: 0
-            val cited = turn.segments.filterIsInstance<AnswerSegment.Cite>().map { it.n }.distinct().size
+            val cited = turn.cited.size
             val n = maxOf(read, cited)
-            val doubted = turn.segments.any { it is AnswerSegment.Unverified }
+            val doubted = turn.doubted
             val t = turn.timing
             (if (doubted) StageMark.Doubted else StageMark.Done) to buildString {
                 append(
@@ -301,11 +304,11 @@ private fun stageText(turn: Turn): String = if (turn.loadingModel) {
     AskStage.READING -> "Reading ${turn.stageDetail} sources…"
     AskStage.COMPUTING -> "Working out the numbers…"
     // Thinking starts once the model has read the sources.
-    AskStage.THINKING -> if (turn.thought.isEmpty()) readingText(turn) else "Thinking it through…"
+    AskStage.THINKING -> if (!turn.hasThought) readingText(turn) else "Thinking it through…"
     // Reformat and small-talk turns read no evidence; their card is empty.
     AskStage.WRITING -> when {
-        turn.segments.isNotEmpty() || turn.card?.top == null -> "Writing…"
-        turn.thought.isNotEmpty() -> if (turn.thoughtDone) "Writing…" else "Thinking it through…"
+        turn.hasAnswer || turn.card?.top == null -> "Writing…"
+        turn.hasThought -> if (turn.thoughtDone) "Writing…" else "Thinking it through…"
         else -> readingText(turn)
     }
     AskStage.DONE -> "Finishing…"
@@ -488,8 +491,11 @@ private fun AnswerText(turn: Turn, onOpen: (OpenSource) -> Unit, modifier: Modif
     val c = MaterialTheme.colorScheme
     val colors = AnswerColors(cite = c.primary, unverified = LocalExtra.current.unverified, codeBackground = c.surfaceContainerHigh)
     val open by rememberUpdatedState(onOpen)
-    val blocks = remember(turn.segments, turn.answering, colors) {
-        answerBlocks(turn.segments, colors, cursor = turn.answering) { n, sentence -> turn.source(n)?.let { open(OpenSource(it, sentence)) } }
+    val onCite: (UInt, String) -> Unit = remember(turn) { { n, sentence -> turn.source(n)?.let { open(OpenSource(it, sentence)) } } }
+    val shown by rememberReveal(turn, live = turn.answering) { revealLength(turn.segments) }
+    val blocks = remember(turn.segments, shown, turn.answering, colors) {
+        val whole = shown >= revealLength(turn.segments)
+        answerBlocks(if (whole) turn.segments else turn.segments.revealed(shown), colors, cursor = turn.answering || !whole, onCite)
     }
     val body = MaterialTheme.typography.bodyLarge
     SelectionContainer {
@@ -561,7 +567,7 @@ fun SourcesRow(sources: List<SourceItem>, numbered: Boolean, onOpen: (OpenSource
                 shape = MaterialTheme.shapes.medium,
                 color = c.surfaceContainerLowest,
                 border = hairline(),
-                modifier = Modifier.width(232.dp).height(148.dp).riseIn("source-$key-$i", delayMs = minOf(i, 4) * 70, rise = 12.dp, enabled = animate),
+                modifier = Modifier.width(232.dp).height(108.dp).riseIn("source-$key-$i", delayMs = minOf(i, 4) * 70, rise = 12.dp, enabled = animate),
             ) {
                 Column(Modifier.padding(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -573,9 +579,9 @@ fun SourcesRow(sources: List<SourceItem>, numbered: Boolean, onOpen: (OpenSource
                         Text(s.section, style = MaterialTheme.typography.labelSmall, color = c.primary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp))
                     }
                     // The license is in the reader, one tap away; the card names only the pack.
-                    Text(s.packTitle, style = MaterialTheme.typography.labelSmall, color = c.outline, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp).testTag("source_credit_line"))
+                    Text(s.packTitle, style = MaterialTheme.typography.labelSmall, color = c.outline, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp).testTag("source_credit_line"))
                     Spacer(Modifier.height(4.dp))
-                    Text(s.snippet, style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Text(s.snippet, style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant, maxLines = if (s.section.isBlank()) 2 else 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -610,10 +616,9 @@ private fun AnswerActions(turn: Turn, onRetry: (() -> Unit)?, speaking: Boolean,
 }
 
 /** Next steps under an answer: think it through, and under the latest one rewrite it, compare its main topic, or go on to a related article. */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FollowUpChips(turn: Turn, onThinkThrough: (() -> Unit)?, onAsk: ((String) -> Unit)?, onDraft: ((String) -> Unit)?) {
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.testTag("follow_up_chips")) {
+    Row(Modifier.horizontalScroll(rememberScrollState()).testTag("follow_up_chips"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (onThinkThrough != null) {
             AssistChip(
                 onClick = onThinkThrough,
@@ -622,10 +627,10 @@ private fun FollowUpChips(turn: Turn, onThinkThrough: (() -> Unit)?, onAsk: ((St
                 modifier = Modifier.testTag("think_through"),
             )
         }
-        if (onAsk == null) return@FlowRow
+        if (onAsk == null) return@Row
         SuggestionChip(onClick = { onAsk("Make it shorter") }, label = { Text("Shorter") })
         SuggestionChip(onClick = { onAsk("Explain it more simply") }, label = { Text("Simpler") })
-        if (turn.kind != TurnKind.QUESTION) return@FlowRow
+        if (turn.kind != TurnKind.QUESTION) return@Row
         val card = turn.card
         val topic = card?.entities?.firstOrNull()?.substringBefore(" (")
         if (onDraft != null && topic != null) {
@@ -729,7 +734,8 @@ private fun ThoughtBlock(turn: Turn) {
             }
         }
         val thoughtStyle = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic)
-        val text = remember(turn.thought) { plainThought(turn.thought) }
+        val shown by rememberReveal(turn, live) { turn.thought.length }
+        val text = remember(turn.thought, shown) { plainThought(turn.thought.take(shown)) }
         if (live) {
             Spacer(Modifier.height(6.dp))
             ThoughtWindow(text, thoughtStyle)
@@ -742,7 +748,9 @@ private fun ThoughtBlock(turn: Turn) {
 
 /** The reasoning without its Markdown marks: bold stars go, "* " list items get a bullet. */
 private fun plainThought(s: String): String =
-    s.replace("**", "").lines().joinToString("\n") { l -> l.replaceFirst(Regex("^(\\s*)[*-] "), "$1• ") }
+    s.replace("**", "").lines().joinToString("\n") { l -> l.replaceFirst(THOUGHT_BULLET, "$1• ") }
+
+private val THOUGHT_BULLET = Regex("^(\\s*)[*-] ")
 
 /** The newest lines of the reasoning, pinned to the bottom; older lines fade out under the top edge. */
 @Composable

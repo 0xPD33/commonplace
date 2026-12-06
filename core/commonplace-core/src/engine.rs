@@ -1311,7 +1311,11 @@ impl Engine {
                 if !thought_done {
                     thought_done = raw.contains("</think>");
                     closes = raw.matches("</think>").count();
-                    sink.event(Event::Thinking { text: thought.trim().to_string(), done: thought_done });
+                    // The limit of the answer events below. The last reasoning event always goes, and it opens the gate for the first answer word.
+                    if thought_done || !last_event.is_some_and(|t: Instant| t.elapsed().as_millis() < 100) {
+                        last_event = (!thought_done).then(Instant::now);
+                        sink.event(Event::Thinking { text: thought.trim().to_string(), done: thought_done });
+                    }
                     if thought_done {
                         stage(&mut rec, Stage::Writing, String::new());
                     }
@@ -1525,12 +1529,17 @@ impl Engine {
         let numbers: HashSet<String> = crate::text::numbers(&prev.answer).into_iter().collect();
         sink.event(Event::Sources(prev.sources.clone()));
         let mut raw = String::new();
+        let mut last_event: Option<Instant> = None;
         let st = llm.generate(prompts::REFORMAT_SYSTEM, &prompts::reformat_user(&prev.query, &prev.answer, request), &GenParams { cancel: sink.cancel_flag(), ..GenParams::synthesis(max_tokens) }, &mut |t| {
             raw.push_str(t);
             if rec.ttft_ms.is_none() && !raw.trim().is_empty() {
                 rec.ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
             }
-            sink.event(Event::Answer { segments: citations::check(&raw, n, &numbers), raw: raw.clone(), done: false });
+            // At most 10 events a second, as for a question; the done event follows.
+            if !last_event.is_some_and(|t: Instant| t.elapsed().as_millis() < 100) {
+                last_event = Some(Instant::now());
+                sink.event(Event::Answer { segments: citations::check(&raw, n, &numbers), raw: raw.clone(), done: false });
+            }
             !sink.cancelled()
         })?;
         rec.synthesis = Some(st);

@@ -3,6 +3,7 @@ package app.commonplace.ui
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
@@ -52,6 +53,47 @@ fun spokenText(segments: List<AnswerSegment>): String =
         }
     }.lines().map { it.replace(MARKS, "").trim() }.filter { it.isNotEmpty() && !RULE.matches(it) }
         .joinToString("\n") { if (it.last() in ".!?:;") it else "$it." }
+
+/** The length of an answer for the reveal: its characters, and 1 for each citation. */
+fun revealLength(segments: List<AnswerSegment>): Int = segments.sumOf {
+    when (it) {
+        is AnswerSegment.Text -> it.text.length
+        is AnswerSegment.Unverified -> it.text.length
+        is AnswerSegment.Cite -> 1
+    }
+}
+
+/** The first [length] units of an answer, counted as in [revealLength]. A cut does not split a surrogate pair. */
+fun List<AnswerSegment>.revealed(length: Int): List<AnswerSegment> {
+    val out = ArrayList<AnswerSegment>()
+    var left = length
+    for (s in this) {
+        if (left <= 0) break
+        val text = when (s) {
+            is AnswerSegment.Text -> s.text
+            is AnswerSegment.Unverified -> s.text
+            is AnswerSegment.Cite -> {
+                out += s
+                left--
+                continue
+            }
+        }
+        if (text.length <= left) {
+            out += s
+            left -= text.length
+            continue
+        }
+        val part = text.substring(0, if (text[left - 1].isHighSurrogate()) left - 1 else left)
+        if (part.isNotEmpty()) out += if (s is AnswerSegment.Text) AnswerSegment.Text(part) else AnswerSegment.Unverified(part)
+        break
+    }
+    return out
+}
+
+/** A citation tap as a value: two parses of the same text give equal links, so Compose skips a block that did not change. */
+private data class CiteTap(val n: UInt, val sentence: String, val onCite: (UInt, String) -> Unit) : LinkInteractionListener {
+    override fun onClick(link: LinkAnnotation) = onCite(n, sentence)
+}
 
 /**
  * The Markdown subset small models write (headings, bullet and numbered lists, **bold**, *italic*,
@@ -156,9 +198,7 @@ private fun inline(
                 val (n, sentence) = cites[cite]
                 val sup = SpanStyle(baselineShift = BaselineShift(0.35f), fontSize = 0.76.em, color = colors.cite)
                 if (prevCite) withStyle(sup) { append(",") }
-                val link = LinkAnnotation.Clickable("cite-$n", TextLinkStyles(SpanStyle(color = colors.cite, fontWeight = FontWeight.Bold))) {
-                    onCite(n, sentence)
-                }
+                val link = LinkAnnotation.Clickable("cite-$n", TextLinkStyles(SpanStyle(color = colors.cite, fontWeight = FontWeight.Bold)), CiteTap(n, sentence, onCite))
                 withLink(link) { withStyle(sup) { append(if (prevCite) "$n" else " $n") } }
                 prevCite = true
                 i++

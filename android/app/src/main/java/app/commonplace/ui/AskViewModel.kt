@@ -3,6 +3,7 @@ package app.commonplace.ui
 import android.app.Application
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -21,6 +22,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.commonplace_ffi.AnswerCard
 import uniffi.commonplace_ffi.AnswerSegment
 import uniffi.commonplace_ffi.AskInput
@@ -47,6 +49,11 @@ class Turn(val query: String, val think: Boolean = false) {
     var card by mutableStateOf<AnswerCard?>(null)
     var sources by mutableStateOf<List<SourceItem>>(emptyList())
     var segments by mutableStateOf<List<AnswerSegment>>(emptyList())
+    // Facts about the streamed text. A reader recomposes when the fact changes, not on each streamed update.
+    val hasThought by derivedStateOf { thought.isNotEmpty() }
+    val hasAnswer by derivedStateOf { segments.isNotEmpty() }
+    val doubted by derivedStateOf { segments.any { it is AnswerSegment.Unverified } }
+    val cited by derivedStateOf { segments.filterIsInstance<AnswerSegment.Cite>().map { it.n }.distinct() }
     var done by mutableStateOf(false)
     var answering by mutableStateOf(true)
     var error by mutableStateOf<String?>(null)
@@ -374,13 +381,16 @@ class AskViewModel(app: Application, private val restored: SavedStateHandle) : A
 
     fun open(id: Long) {
         if (busy) return
-        val loaded = saved.load(id)
-        if (loaded.isEmpty()) return
-        stopSpeaking()
-        turns.clear()
-        turns += loaded.map(Turn::restore)
-        conversationId = id
-        restored[KEY_CONVERSATION] = id
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) { saved.load(id) }
+            // A question that started during the read keeps the screen.
+            if (loaded.isEmpty() || busy) return@launch
+            stopSpeaking()
+            turns.clear()
+            turns += loaded.map(Turn::restore)
+            conversationId = id
+            restored[KEY_CONVERSATION] = id
+        }
     }
 
     fun deleteConversation(id: Long) {

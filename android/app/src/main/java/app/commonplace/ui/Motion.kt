@@ -5,8 +5,14 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.IntState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.graphicsLayer
@@ -15,6 +21,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 
 /** True when the user turned animations off in the Android settings ("Remove animations"). */
 @Composable
@@ -59,4 +66,35 @@ fun Modifier.riseIn(key: Any, delayMs: Int = 0, rise: Dp = 16.dp, enabled: Boole
         alpha = p.value
         translationY = (1f - p.value) * px
     }
+}
+
+/**
+ * A count that follows [target] frame by frame, so text that arrives in bursts appears at an even pace.
+ * It starts at the target and stays about 0.2 s behind while the target grows. After [live] ends, it closes the gap fast.
+ */
+@Composable
+fun rememberReveal(key: Any, live: Boolean, target: () -> Int): IntState {
+    val reduce = rememberReduceMotion()
+    val goal by rememberUpdatedState(target)
+    val isLive by rememberUpdatedState(live)
+    val shown = remember(key) { mutableIntStateOf(target()) }
+    LaunchedEffect(key, reduce) {
+        var last = 0L
+        var carry = 0f
+        snapshotFlow { goal() }.collectLatest { end ->
+            if (reduce || end < shown.intValue) shown.intValue = end
+            while (shown.intValue < end) {
+                val now = withFrameNanos { it }
+                val seconds = if (last == 0L) 0f else (now - last) / 1e9f
+                last = now
+                // Units per second: in proportion to the gap, with a floor so that the last units arrive.
+                carry += maxOf(if (isLive) 20f else 200f, (end - shown.intValue) / 0.2f) * seconds
+                val step = carry.toInt()
+                carry -= step
+                shown.intValue = minOf(end, shown.intValue + step)
+            }
+            last = 0L
+        }
+    }
+    return shown
 }

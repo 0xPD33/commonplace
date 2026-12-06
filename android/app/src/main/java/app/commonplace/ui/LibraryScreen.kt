@@ -23,16 +23,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.LibraryBooks
-import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.DataObject
-import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material3.AlertDialog
@@ -43,6 +40,7 @@ import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -66,7 +64,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -445,16 +442,13 @@ fun LibraryScreen(onBack: () -> Unit, onNotice: (String) -> Unit, onAskDocument:
             items(knowledge, key = { it.packId }) { p ->
                 PackRow(
                     modifier = Modifier.animateItem(),
-                    icon = Icons.AutoMirrored.Outlined.LibraryBooks,
                     title = p.title,
-                    subtitle = "${count(p.passages)} passages · ${count(p.articles)} articles · snapshot ${p.snapshotDate}",
-                    detail = buildList {
-                        add(bytes(p.sizeBytes.toLong()))
-                        if (p.hasDense) add("semantic search")
-                        if (p.hasCards) add("fact cards")
-                        if (p.unverified) add(NOT_FROM_CATALOG)
-                    }.joinToString(" · "),
-                    license = p.license,
+                    facts = "${count(p.passages)} passages · ${bytes(p.sizeBytes.toLong())}" + if (p.unverified) " · $NOT_FROM_CATALOG" else "",
+                    details = listOf(
+                        "${count(p.articles)} articles · snapshot ${p.snapshotDate}",
+                        listOfNotNull("semantic search".takeIf { p.hasDense }, "fact cards".takeIf { p.hasCards }).joinToString(" · "),
+                        p.license,
+                    ),
                     enabled = vm.toggling[p.packId] ?: p.enabled,
                     onEnabled = { vm.setEnabled(p.packId, p.title, it) },
                     onVerify = { vm.verify(p.packId, p.title) },
@@ -464,7 +458,7 @@ fun LibraryScreen(onBack: () -> Unit, onNotice: (String) -> Unit, onAskDocument:
             }
             if (l?.hasWikidata == true) {
                 item {
-                    PackRow(Icons.Outlined.DataObject, "Wikidata facts", "Numbers and dates for people, places and things", bytes(l.wikidataSizeBytes.toLong()) + " · CC0",
+                    PackRow("Wikidata facts", bytes(l.wikidataSizeBytes.toLong()) + " · numbers and dates", listOf("Numbers and dates for people, places and things", "CC0"),
                         enabled = vm.toggling[WIKIDATA] ?: l.wikidataEnabled, onEnabled = { vm.setEnabled(WIKIDATA, "Wikidata facts", it) },
                         onVerify = { vm.verify(WIKIDATA, "Wikidata facts") }, onRemove = { confirmRemove = WIKIDATA }, onNotice = { onNotice(WIKIDATA) })
                 }
@@ -477,10 +471,9 @@ fun LibraryScreen(onBack: () -> Unit, onNotice: (String) -> Unit, onAskDocument:
             items(documents, key = { it.packId }) { p ->
                 PackRow(
                     modifier = Modifier.animateItem(),
-                    icon = Icons.Outlined.Description,
                     title = p.title,
-                    subtitle = "${count(p.passages)} ${if (p.passages == 1UL) "passage" else "passages"} · ${bytes(p.sizeBytes.toLong())}",
-                    detail = "added ${p.snapshotDate}",
+                    facts = "${count(p.passages)} ${if (p.passages == 1UL) "passage" else "passages"} · ${bytes(p.sizeBytes.toLong())}",
+                    details = listOf("added ${p.snapshotDate}"),
                     enabled = vm.toggling[p.packId] ?: p.enabled,
                     onEnabled = { vm.setEnabled(p.packId, p.title, it) },
                     onVerify = { vm.verify(p.packId, p.title) },
@@ -508,16 +501,15 @@ fun LibraryScreen(onBack: () -> Unit, onNotice: (String) -> Unit, onAskDocument:
                 val loaded = m.answers && (model as? ModelState.Loaded)?.kind == m.kind
                 PackRow(
                     modifier = Modifier.animateItem(),
-                    icon = Icons.Outlined.Memory,
                     title = m.title,
-                    subtitle = when (m.kind) {
+                    facts = bytes(m.sizeBytes.toLong()) + " · " + when (m.kind) {
                         ModelKind.FAST -> "Fast model · default"
                         ModelKind.SMALL -> "Small model · for 8 GB phones"
                         ModelKind.VOICE -> "Voice input · speak your question"
                         ModelKind.READ_ALOUD -> "Read aloud · a voice for answers, English"
                         ModelKind.DRAFTER -> "Speed pack · the model writes faster"
-                    } + if (loaded) " · loaded" else "",
-                    detail = "${bytes(m.sizeBytes.toLong())} · ${m.license}" + if (m.unverified) " · $NOT_FROM_CATALOG" else "",
+                    } + (if (loaded) " · loaded" else "") + if (m.unverified) " · $NOT_FROM_CATALOG" else "",
+                    details = listOf(m.license),
                     onVerify = { vm.verify(m.packId, m.title) },
                     onRemove = { confirmRemove = m.packId },
                     onNotice = { onNotice(m.packId) },
@@ -624,14 +616,13 @@ fun ImportProgress(s: ImportState) {
 
 @Composable
 private fun PackRow(
-    icon: ImageVector,
     title: String,
-    subtitle: String,
-    detail: String,
+    /** The line under the title: what the user needs to pick a row. */
+    facts: String,
+    /** More about the pack, such as its license. They show at the top of the actions menu; blank lines are left out. */
+    details: List<String>,
     onVerify: () -> Unit,
     onRemove: () -> Unit,
-    /** One line; the full text is in the pack's notice. */
-    license: String = "",
     /** `null` for rows that cannot be switched off (models). */
     enabled: Boolean? = null,
     onEnabled: (Boolean) -> Unit = {},
@@ -644,17 +635,11 @@ private fun PackRow(
     var menu by remember { mutableStateOf(false) }
     val dim = Modifier.alpha(if (enabled == false) 0.5f else 1f)
     Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerLow, border = hairline(), modifier = modifier.fillMaxWidth().testTag("pack_row")) {
-        Row(Modifier.padding(start = 16.dp, top = 14.dp, bottom = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = dim)
-            Spacer(Modifier.width(14.dp))
+        Row(Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Column(dim) {
                     Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(detail, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline)
-                    if (license.isNotEmpty()) {
-                        Text(license, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.outline, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
+                    Text(facts, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 if (enabled == false) Text("Off: not searched", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (onAsk != null && enabled != false) {
@@ -670,6 +655,12 @@ private fun PackRow(
             }
             IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.MoreVert, "Actions") }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                Column(Modifier.widthIn(max = 256.dp).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    for (line in details) {
+                        if (line.isNotBlank()) Text(line, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 if (onNotice != null) DropdownMenuItem(text = { Text("View notice") }, onClick = { menu = false; onNotice() }, modifier = Modifier.testTag("view_notice"))
                 DropdownMenuItem(text = { Text("Check integrity") }, onClick = { menu = false; onVerify() })
                 DropdownMenuItem(text = { Text("Remove") }, onClick = { menu = false; onRemove() })

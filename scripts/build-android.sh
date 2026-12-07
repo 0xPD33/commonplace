@@ -13,7 +13,6 @@ APP=android/app/src/main
 M=data/models
 
 [[ -d $M/leaf-mt && -d $M/ettin-17m ]] || scripts/fetch-models.sh encoders
-[[ -f $M/reader/onnx/model_int8.onnx ]] || scripts/fetch-models.sh fastlane
 
 # 1. Rust core → jniLibs/<abi>/libcommonplace_ffi.so (stripped).
 targs=()
@@ -36,8 +35,8 @@ cp $M/ettin-17m/tokenizer.json "$E/ettin-17m/"
 if [[ " ${ABIS[*]} " == *" arm64-v8a "* ]]; then cp $M/ettin-17m/onnx/model_sel8.onnx "$E/ettin-17m/onnx/"; fi
 if [[ " ${ABIS[*]} " == *" x86_64 "* ]]; then cp $M/ettin-17m/onnx/model_quint8_avx2.onnx "$E/ettin-17m/onnx/"; fi
 for d in 2_Dense 3_LayerNorm 4_Dense; do mkdir -p "$E/ettin-17m/$d" && cp $M/ettin-17m/$d/model.safetensors "$E/ettin-17m/$d/"; done
-# Extractive reader for the featured snippet (the int8 file runs on arm64 and x86_64).
-mkdir -p "$E/reader/onnx" && cp $M/reader/tokenizer.json "$E/reader/" && cp $M/reader/onnx/model_int8.onnx "$E/reader/onnx/"
+# Top-3 extractive span head (1.39 MB int8, runs on frozen Ettin states; replaces the 90.5 MB DeBERTa reader).
+cp "$APP/assets/span_head_int8.onnx" "$E/ettin-17m/onnx/"
 (cd "$E" && find . -type f | sort > manifest.txt)
 # The Diagnostics accuracy check asks the eval canary questions.
 mkdir -p "$APP/assets/eval" && cp eval/canary.jsonl "$APP/assets/eval/"

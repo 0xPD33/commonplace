@@ -86,6 +86,8 @@ pub struct Hit {
     /// Sentence-head logits of `evidence::pieces(&passage.text)` for the rerank query; `None` for a piece past the
     /// reranker's 256-token cut.
     pub sentence_scores: Option<Vec<Option<f32>>>,
+    /// Extractive answer span decoded by a two-stage reranker's span head (replaces the standalone Reader).
+    pub span: Option<crate::encoders::Span>,
 }
 
 impl Hit {
@@ -130,6 +132,8 @@ pub struct Retriever<'a> {
     pub query_emb: Option<(&'a str, &'a [f32])>,
     /// Intent probabilities from `Head::intent().probs()`, used by pack calibration.
     pub intent_probs: Option<&'a [f32]>,
+    /// Decode extractive answer spans on the top 3 passages (only needed for simple lookups).
+    pub want_spans: bool,
 }
 
 impl Retriever<'_> {
@@ -319,7 +323,7 @@ impl Retriever<'_> {
                     .zip(recs)
                     .filter_map(|((i, pid), rec)| {
                         let a = arts.get(&rec.article_id)?.clone();
-                        Some((i, Hit { pack, pid, article: a, passage: rec, fused: ids[i].1, rerank: None, sentence_scores: None }))
+                        Some((i, Hit { pack, pid, article: a, passage: rec, fused: ids[i].1, rerank: None, sentence_scores: None, span: None }))
                     })
                     .collect())
                 };
@@ -343,13 +347,14 @@ impl Retriever<'_> {
             let todo: Vec<usize> = (0..hits.len()).filter(|&i| hits[i].rerank.is_none()).collect();
             let docs: Vec<String> = todo.iter().map(|&i| hits[i].rerank_text()).collect();
             let spans: Vec<Vec<(usize, usize)>> = if self.s.sentence_head { todo.iter().map(|&i| crate::evidence::piece_spans(&hits[i])).collect() } else { vec![] };
-            let (scores, sents) = if docs.is_empty() { (vec![], vec![]) } else { rr.score_spans(query, &docs, &spans)? };
+            let (scores, sents, qa_spans) = if docs.is_empty() { (vec![], vec![], vec![]) } else { rr.score_all(query, &docs, &spans, self.want_spans)? };
             // `hits` arrive in fusion order, so the index is the retrieval rank.
             let n = hits.len() as f32;
-            for ((&i, s), sent) in todo.iter().zip(scores).zip(sents) {
+            for (((&i, s), sent), sp) in todo.iter().zip(scores).zip(sents).zip(qa_spans) {
                 let blend = self.s.rerank_blend * (1.0 - i as f32 / n);
                 hits[i].rerank = Some(s - list_penalty(&hits[i].article.title) + self.pack_offset(hits[i].pack) + blend);
                 hits[i].sentence_scores = self.s.sentence_head.then_some(sent);
+                hits[i].span = sp;
             }
             hits.sort_unstable_by(|a, b| b.score().total_cmp(&a.score()));
         }

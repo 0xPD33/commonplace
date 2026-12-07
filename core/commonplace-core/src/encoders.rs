@@ -332,12 +332,47 @@ impl SentenceHead {
 /// Per doc, one sentence-head logit per span; `None` past the 256-token cut.
 pub type SpanScores = Vec<Vec<Option<f32>>>;
 
+enum RerankEngine {
+    /// Shipped ONNX graph outputting `last_hidden_state`, scored by external `2_Dense/3_LayerNorm/4_Dense`,
+    /// with an optional lightweight `span_head_int8.onnx` (~1.3 MB) run only on the top-3 winning passages.
+    Legacy {
+        session: Mutex<Session>,
+        head: RerankHead,
+        span_head: Option<Mutex<Session>>,
+    },
+    /// Unified ONNX graph outputting `last_hidden_state`, `l6_logits`, `start_logits`, and `end_logits`.
+    Unified {
+        session: Mutex<Session>,
+    },
+}
+
 pub struct Reranker {
-    session: Mutex<Session>,
+    engine: RerankEngine,
     tok: Tokenizer,
     tok_short: Tokenizer,
-    head: RerankHead,
     pub batch: usize,
+}
+
+fn decode_span(start: &[f32], end: &[f32], enc: &tokenizers::Encoding, text: &str) -> Option<Span> {
+    let n = start.len().min(end.len()).min(enc.get_ids().len());
+    if n == 0 {
+        return None;
+    }
+    let null = start[0] + end[0];
+    let in_passage: Vec<bool> = enc.get_sequence_ids().iter().take(n).map(|s| *s == Some(1)).collect();
+    let mut best: Option<(f32, usize, usize)> = None;
+    for i in (0..n).filter(|&i| in_passage[i]) {
+        for j in (i..(i + READER_MAX_SPAN).min(n)).take_while(|&j| in_passage[j]) {
+            let sc = start[i] + end[j];
+            if best.is_none_or(|b| sc > b.0) {
+                best = Some((sc, i, j));
+            }
+        }
+    }
+    let (sc, i, j) = best.filter(|b| b.0 > null)?;
+    let (a, b) = (enc.get_offsets()[i].0, enc.get_offsets()[j].1);
+    let out = text.get(a..b).unwrap_or_default().trim().to_string();
+    (!out.is_empty()).then(|| Span { text: out, margin: sc - null })
 }
 
 impl Reranker {
@@ -364,18 +399,43 @@ impl Reranker {
                 ..Default::default()
             }))
             .map_err(|e| anyhow!("{e}"))?;
-        Ok(Self { session: Mutex::new(session(&dir.join(model), threads)?), tok, tok_short, head: RerankHead::load(dir)?, batch: 8 })
+
+        let model_path = dir.join(model);
+        let sess = session(&model_path, threads)?;
+        let unified = sess.outputs().iter().any(|o| o.name() == "start_logits");
+        let engine = if unified {
+            RerankEngine::Unified { session: Mutex::new(sess) }
+        } else {
+            let span_path = model_path.parent().unwrap_or(dir).join("span_head_int8.onnx");
+            let span_head = if span_path.exists() { Some(Mutex::new(session(&span_path, threads)?)) } else { None };
+            RerankEngine::Legacy { session: Mutex::new(sess), head: RerankHead::load(dir)?, span_head }
+        };
+        Ok(Self { engine, tok, tok_short, batch: 8 })
+    }
+
+    /// True when the loaded reranker already produces extractive answer spans (replaces the standalone Reader).
+    pub fn has_spans(&self) -> bool {
+        match &self.engine {
+            RerankEngine::Unified { .. } => true,
+            RerankEngine::Legacy { span_head, .. } => span_head.is_some(),
+        }
     }
 
     /// Relevance logits for (query, doc) pairs, in input order. Each batch holds pairs of similar length,
     /// so a short pair is not padded to the longest one.
     pub fn score(&self, query: &str, docs: &[String]) -> Result<Vec<f32>> {
-        Ok(self.score_spans(query, docs, &[])?.0)
+        Ok(self.score_all(query, docs, &[], false)?.0)
     }
 
     /// `score`, plus a sentence-head logit for each byte span of each doc (`spans[i]` belongs to `docs[i]`;
     /// empty `spans` scores none). A span that the 256-token cut left without tokens gets `None`.
     pub fn score_spans(&self, query: &str, docs: &[String], spans: &[Vec<(usize, usize)>]) -> Result<(Vec<f32>, SpanScores)> {
+        let (scores, sents, _) = self.score_all(query, docs, spans, false)?;
+        Ok((scores, sents))
+    }
+
+    /// Full rerank pass: relevance logits, optional sentence-head logits, and (on unified v2 models) extractive spans.
+    pub fn score_all(&self, query: &str, docs: &[String], spans: &[Vec<(usize, usize)>], want_spans: bool) -> Result<(Vec<f32>, SpanScores, Vec<Option<Span>>)> {
         let pairs: Vec<(String, String)> = docs.iter().map(|d| (query.to_string(), d.clone())).collect();
         let tok = if spans.is_empty() { &self.tok_short } else { &self.tok };
         let encs = tok.encode_batch(pairs, true).map_err(|e| anyhow!("{e}"))?;
@@ -385,27 +445,102 @@ impl Reranker {
         order.sort_by_key(|&i| lens[i]);
         let mut scores = vec![0f32; docs.len()];
         let mut sent: Vec<Vec<Option<f32>>> = vec![Vec::new(); docs.len()];
+        let mut qa_spans: Vec<Option<Span>> = vec![None; docs.len()];
+
+        // Keep hidden states for top-3 passages when running the standalone top-3 span head on frozen Ettin.
+        let save_top3 = want_spans && matches!(&self.engine, RerankEngine::Legacy { span_head: Some(_), .. });
+        let mut saved_h: Vec<Option<Vec<f32>>> = if save_top3 { vec![None; docs.len()] } else { Vec::new() };
+        let mut hidden_d = 0usize;
+
         for chunk in order.chunks(self.batch) {
             let (b, n) = (chunk.len(), chunk.iter().map(|&i| lens[i]).max().unwrap_or(0));
             let ids: Vec<i64> = chunk.iter().flat_map(|&i| encs[i].get_ids()[..n].iter().map(|&x| x as i64)).collect();
             let mask: Vec<i64> = chunk.iter().flat_map(|&i| encs[i].get_attention_mask()[..n].iter().map(|&x| x as i64)).collect();
-            let mut s = self.session.lock().unwrap();
-            let out = s.run(ort::inputs![
-                "input_ids" => TensorRef::from_array_view(([b, n], &ids[..]))?,
-                "attention_mask" => TensorRef::from_array_view(([b, n], &mask[..]))?,
-            ])?;
-            let (shape, hidden) = out["last_hidden_state"].try_extract_tensor::<f32>()?;
-            let d = shape[2] as usize;
-            ensure!(d == self.head.d, "hidden size {d} != head size {}", self.head.d);
-            for (j, &i) in chunk.iter().enumerate() {
-                let states = &hidden[j * n * d..(j + 1) * n * d];
-                scores[i] = self.head.score(&states[..d]);
-                if let Some(sp) = spans.get(i).filter(|sp| !sp.is_empty()) {
-                    sent[i] = SENTENCE_HEAD.score_spans(&encs[i], states, d, sp);
+            match &self.engine {
+                RerankEngine::Legacy { session, head, .. } => {
+                    let mut s = session.lock().unwrap();
+                    let out = s.run(ort::inputs![
+                        "input_ids" => TensorRef::from_array_view(([b, n], &ids[..]))?,
+                        "attention_mask" => TensorRef::from_array_view(([b, n], &mask[..]))?,
+                    ])?;
+                    let (shape, hidden) = out["last_hidden_state"].try_extract_tensor::<f32>()?;
+                    let d = shape[2] as usize;
+                    hidden_d = d;
+                    ensure!(d == head.d, "hidden size {d} != head size {}", head.d);
+                    for (j, &i) in chunk.iter().enumerate() {
+                        let states = &hidden[j * n * d..(j + 1) * n * d];
+                        scores[i] = head.score(&states[..d]);
+                        if let Some(sp) = spans.get(i).filter(|sp| !sp.is_empty()) {
+                            sent[i] = SENTENCE_HEAD.score_spans(&encs[i], states, d, sp);
+                        }
+                        if save_top3 {
+                            let li = lens[i];
+                            saved_h[i] = Some(states[..li * d].to_vec());
+                        }
+                    }
+                }
+                RerankEngine::Unified { session } => {
+                    let mut s = session.lock().unwrap();
+                    let out = s.run(ort::inputs![
+                        "input_ids" => TensorRef::from_array_view(([b, n], &ids[..]))?,
+                        "attention_mask" => TensorRef::from_array_view(([b, n], &mask[..]))?,
+                    ])?;
+                    let (shape, hidden) = out["last_hidden_state"].try_extract_tensor::<f32>()?;
+                    let (_, l6) = out["l6_logits"].try_extract_tensor::<f32>()?;
+                    let (_, sl) = out["start_logits"].try_extract_tensor::<f32>()?;
+                    let (_, el) = out["end_logits"].try_extract_tensor::<f32>()?;
+                    let d = shape[2] as usize;
+                    for (j, &i) in chunk.iter().enumerate() {
+                        scores[i] = l6[j];
+                        if let Some(sp) = spans.get(i).filter(|sp| !sp.is_empty()) {
+                            let states = &hidden[j * n * d..(j + 1) * n * d];
+                            sent[i] = SENTENCE_HEAD.score_spans(&encs[i], states, d, sp);
+                        }
+                        if want_spans {
+                            let li = lens[i];
+                            qa_spans[i] = decode_span(&sl[j * n..j * n + li], &el[j * n..j * n + li], &encs[i], &docs[i]);
+                        }
+                    }
                 }
             }
         }
-        Ok((scores, sent))
+        if save_top3
+            && !docs.is_empty()
+            && let RerankEngine::Legacy { span_head: Some(sh), .. } = &self.engine
+        {
+            let mut top3: Vec<usize> = (0..docs.len()).collect();
+            top3.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+            top3.truncate(3);
+            let b = top3.len();
+            let n = top3.iter().map(|&i| lens[i]).max().unwrap_or(0);
+            let mut h_in = vec![0f32; b * n * hidden_d];
+            let mut m_in = vec![0i64; b * n];
+            let mut t_in = vec![0i64; b * n];
+            for (j, &i) in top3.iter().enumerate() {
+                let li = lens[i];
+                if let Some(h) = &saved_h[i] {
+                    h_in[j * n * hidden_d..j * n * hidden_d + li * hidden_d].copy_from_slice(h);
+                }
+                let seq = encs[i].get_sequence_ids();
+                for t in 0..li {
+                    m_in[j * n + t] = 1;
+                    t_in[j * n + t] = if seq[t] == Some(1) { 1 } else { 0 };
+                }
+            }
+            let mut s = sh.lock().unwrap();
+            let out = s.run(ort::inputs![
+                "hidden_states" => TensorRef::from_array_view(([b, n, hidden_d], &h_in[..]))?,
+                "attention_mask" => TensorRef::from_array_view(([b, n], &m_in[..]))?,
+                "token_type_ids" => TensorRef::from_array_view(([b, n], &t_in[..]))?,
+            ])?;
+            let (_, sl) = out["start_logits"].try_extract_tensor::<f32>()?;
+            let (_, el) = out["end_logits"].try_extract_tensor::<f32>()?;
+            for (j, &i) in top3.iter().enumerate() {
+                let li = lens[i];
+                qa_spans[i] = decode_span(&sl[j * n..j * n + li], &el[j * n..j * n + li], &encs[i], &docs[i]);
+            }
+        }
+        Ok((scores, sent, qa_spans))
     }
 }
 

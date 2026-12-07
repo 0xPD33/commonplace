@@ -350,18 +350,28 @@ impl Engine {
 
     /// Stage 2b: extractive span in the top passages. Emits an updated card when a span passes agreement.
     fn run_reader(&self, lib: &Library, query: &str, hits: &[Hit], mut card: Card, sink: &dyn EventSink) -> Option<(f64, Option<Card>)> {
-        let reader = self.reader()?;
         let t = Instant::now();
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
         let mut best: Option<(crate::encoders::Span, &Hit)> = None;
-        for h in hits.iter().take(3) {
-            if sink.cancelled() {
-                return Some((ms(t), None));
+        if self.rr.as_ref().is_some_and(|r| r.has_spans()) {
+            for h in hits.iter().take(3) {
+                if let Some(span) = &h.span
+                    && best.as_ref().is_none_or(|b| span.margin > b.0.margin)
+                {
+                    best = Some((span.clone(), h));
+                }
             }
-            if let Ok(Some(span)) = reader.read(query, &h.passage.text)
-                && best.as_ref().is_none_or(|b| span.margin > b.0.margin)
-            {
-                best = Some((span, h));
+        } else {
+            let reader = self.reader()?;
+            for h in hits.iter().take(3) {
+                if sink.cancelled() {
+                    return Some((ms(t), None));
+                }
+                if let Ok(Some(span)) = reader.read(query, &h.passage.text)
+                    && best.as_ref().is_none_or(|b| span.margin > b.0.margin)
+                {
+                    best = Some((span, h));
+                }
             }
         }
         let elapsed = ms(t);
@@ -401,7 +411,7 @@ impl Engine {
         let lib = self.library();
         let s = self.settings.read().unwrap().clone();
         let route = route::route(&lib, query, self.rr.as_ref(), &[], &[]);
-        let retriever = Retriever { lib: &lib, enc: self.enc.as_ref(), rr: self.rr.as_ref(), s: &s.retrieval, scope: &[], query_emb: None, intent_probs: None };
+        let retriever = Retriever { lib: &lib, enc: self.enc.as_ref(), rr: self.rr.as_ref(), s: &s.retrieval, scope: &[], query_emb: None, intent_probs: None, want_spans: false };
         let mut st = Default::default();
         let mut hits = match depth {
             Some(d) => retriever.candidate_dump(&route.query, &route.entities, d)?,
@@ -886,6 +896,7 @@ impl Engine {
                 scope: &req.packs,
                 query_emb: emb.as_deref().map(|e| (norm_query.as_str(), e)),
                 intent_probs: None,
+                want_spans: false,
             };
             let (route, search_res) = std::thread::scope(|sc| {
                 let r = sc.spawn(|| route::route(&lib, &search_text, self.rr.as_ref(), &topics, &req.packs));
@@ -1061,6 +1072,7 @@ impl Engine {
             scope: &req.packs,
             query_emb: emb.as_deref().map(|e| (raw_query.as_str(), e)),
             intent_probs: intent_probs.as_deref(),
+            want_spans: !route.complex,
         };
         let ranked = match pre_search {
             Some(((sparse, dense), st)) if route.query == norm_query => {
@@ -1121,7 +1133,8 @@ impl Engine {
         // Only simple lookups: why/how and multi-part questions have no single span. When an LLM runs, the reader
         // runs off the critical path in parallel with synthesis instead of blocking prefill.
         let mut card = card;
-        let reader_hits = (!route.complex && self.cfg.reader_dir.is_some()).then(|| hits.clone());
+        let has_reader = self.cfg.reader_dir.is_some() || self.rr.as_ref().is_some_and(|r| r.has_spans());
+        let reader_hits = (!route.complex && has_reader).then(|| hits.clone());
 
         // After the card: each chain the hop reranks costs ~18 ms on the Pixel.
         if let Some(rr) = self.rr.as_ref() {

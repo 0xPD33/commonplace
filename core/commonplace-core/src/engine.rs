@@ -860,26 +860,48 @@ impl Engine {
             None => (req.query.clone(), vec![]),
         };
         rec.topics = topics.clone();
-        let mut route = route::route(&lib, &search_text, self.rr.as_ref(), &topics, &req.packs);
+        let norm_query = route::normalize(&search_text);
         // The intent head reads the standalone question. Its best guess sets the cheap choices; only a
         // confident "calc" may start the slow LLM compute call.
         let emb = match msg_emb {
-            Some(e) if route.query == req.query => Some(e),
-            _ => self.enc.as_ref().map(|e| e.encode(&route.query)).transpose()?,
+            Some(e) if norm_query == req.query => Some(e),
+            _ => self.enc.as_ref().map(|e| e.encode(&norm_query)).transpose()?,
         };
         let intent = emb.as_deref().map_or("lookup", |e| Head::intent().best(e));
         let calc_sure = emb.as_deref().is_some_and(|e| Head::intent().classify(e) == "calc");
+        // A first question's answer prompt starts with the system prompt and the question: the backend can
+        // prefill them on its own chip while entity linking and search run.
+        if let Some((_, l)) = llm.as_ref().filter(|_| req.history.is_empty() && !req.think) {
+            let system = if s.how_to_steps && is_how_to(&req.query) { prompts::how_to_system(self.profile().lean).to_string() } else { prompts::synthesis_system(&lib.snapshot_date(), self.profile().lean) };
+            l.prepare(&system, &prompts::synthesis_user_prefix(&norm_query, &[]), &GenParams::synthesis(s.max_answer_tokens));
+        }
+        // On a standalone question, sparse and dense search do not depend on linked entities, so run them in
+        // parallel with entity linking (which hits SQLite and may run Ettin disambiguation).
+        let (mut route, pre_search) = if req.history.is_empty() && rewritten.is_none() {
+            let pre_retriever = Retriever {
+                lib: &lib,
+                enc: self.enc.as_ref(),
+                rr: self.rr.as_ref(),
+                s: &s.retrieval,
+                scope: &req.packs,
+                query_emb: emb.as_deref().map(|e| (norm_query.as_str(), e)),
+                intent_probs: None,
+            };
+            let (route, search_res) = std::thread::scope(|sc| {
+                let r = sc.spawn(|| route::route(&lib, &search_text, self.rr.as_ref(), &topics, &req.packs));
+                let mut st = crate::retrieval::RetrievalStats::default();
+                let s_res = pre_retriever.search(&norm_query, &mut st).map(|lists| (lists, st));
+                (r.join().unwrap(), s_res)
+            });
+            (route, Some(search_res?))
+        } else {
+            (route::route(&lib, &search_text, self.rr.as_ref(), &topics, &req.packs), None)
+        };
         // The rewrite model also marks comparisons, with the conversation in view ("is K2 much shorter?").
         route.compare |= intent == "compare" || rewritten.as_ref().is_some_and(|rw| rw.compare);
         route.complex |= route.compare || intent != "lookup";
         rec.intent = intent.to_string();
         let raw_query = route.query.clone();
-        // A first question's answer prompt starts with the system prompt and the question: the backend can
-        // prefill them on its own chip while the search runs. Follow-ups do the same once their topic resolves.
-        if let Some((_, l)) = llm.as_ref().filter(|_| req.history.is_empty() && !req.think) {
-            let system = if s.how_to_steps && is_how_to(&req.query) { prompts::how_to_system(self.profile().lean).to_string() } else { prompts::synthesis_system(&lib.snapshot_date(), self.profile().lean) };
-            l.prepare(&system, &prompts::synthesis_user_prefix(&route.query, &[]), &GenParams::synthesis(s.max_answer_tokens));
-        }
         // Follow-ups without the rewrite step. A message that the follow-up head reads as needing the last turn
         // takes its topic, and its entities when the message names at most one thing; so does a comparison that
         // names one thing ("Is France bigger?"). An expand or check request searches the last question again.
@@ -1040,7 +1062,14 @@ impl Engine {
             query_emb: emb.as_deref().map(|e| (raw_query.as_str(), e)),
             intent_probs: intent_probs.as_deref(),
         };
-        let ranked = retriever.ranked(&route.query, &route.entities, &mut rec.retrieval)?;
+        let ranked = match pre_search {
+            Some(((sparse, dense), st)) if route.query == norm_query => {
+                rec.retrieval = st;
+                let hits = retriever.fused_from(&sparse, &dense, &route.query, &route.entities, &mut rec.retrieval)?;
+                retriever.rerank(&route.query, hits, usize::MAX, &mut rec.retrieval)?
+            }
+            _ => retriever.ranked(&route.query, &route.entities, &mut rec.retrieval)?,
+        };
         // One passage per title on pass 1, falling back up to two per article when pools are short.
         let shown: HashSet<(&str, u32)> = prev.filter(|_| expand && !check).map_or_else(HashSet::new, |p| p.sources.iter().map(|r| (r.pack_id.as_str(), r.passage_id)).collect());
         let pick = |ranked: &[Hit]| {

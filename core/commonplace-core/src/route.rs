@@ -2,10 +2,56 @@
 //! up the last turn (`encoders::Head`).
 
 use crate::library::Library;
-use crate::pack::{Pack, meta::Article, normalize_title};
+use crate::pack::{meta::Article, normalize_title};
 use crate::encoders::Reranker;
 use crate::text::STOPWORDS;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Default)]
+struct LinkCache {
+    titles: HashMap<String, Option<(u8, Article)>>,
+    codes: HashMap<String, Option<(u8, Article)>>,
+    kinds: HashMap<String, HashSet<String>>,
+    about: HashMap<(u8, u32), bool>,
+}
+
+impl LinkCache {
+    fn lookup_title(&mut self, lib: &Library, scope: &[String], norm: &str) -> Option<(u8, Article)> {
+        if let Some(hit) = self.titles.get(norm) {
+            return hit.clone();
+        }
+        let hit = lib.scoped(scope).filter_map(|(pi, p)| p.meta.lookup_title(norm).ok().flatten().map(|a| (pi, a))).max_by_key(|(_, a)| a.popularity);
+        self.titles.insert(norm.to_string(), hit.clone());
+        hit
+    }
+
+    fn lookup_code(&mut self, lib: &Library, scope: &[String], code: &str) -> Option<(u8, Article)> {
+        if let Some(hit) = self.codes.get(code) {
+            return hit.clone();
+        }
+        let hit = lib.scoped(scope).filter_map(|(pi, p)| p.meta.lookup_code(code).ok().flatten().map(|a| (pi, a))).max_by_key(|(_, a)| a.popularity);
+        self.codes.insert(code.to_string(), hit.clone());
+        hit
+    }
+
+    fn instance_of(&mut self, lib: &Library, scope: &[String], a: &Article) -> HashSet<String> {
+        let Some(qid) = a.qid.as_deref() else { return HashSet::new() };
+        if let Some(k) = self.kinds.get(qid) {
+            return k.clone();
+        }
+        let k = instance_of(lib, scope, a);
+        self.kinds.insert(qid.to_string(), k.clone());
+        k
+    }
+
+    fn about(&mut self, rr: Option<&Reranker>, query: &str, pi: u8, a: &Article) -> bool {
+        let Some(rr) = rr else { return false };
+        *self.about.entry((pi, a.id)).or_insert_with(|| {
+            let doc = format!("{}: {}", a.title, a.oneliner.as_deref().unwrap_or(""));
+            rr.score(query, &[doc]).is_ok_and(|s| s.first().is_some_and(|&s| s >= REDIRECT_MIN_SCORE))
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Entity {
@@ -84,31 +130,33 @@ const KIND_BONUS: f32 = 2.0;
 /// name against the whole question. So the question's other names are read first (most viewed article, no
 /// reranker); a candidate that shares their Wikidata class ("planet") then gets a bonus.
 fn link_entities_with(lib: &Library, query: &str, rr: Option<&Reranker>, scope: &[String]) -> Vec<Entity> {
+    let mut cache = LinkCache::default();
     if rr.is_none() || lib.wikidata.is_none() {
-        return link_pass(lib, query, rr, scope, &[], false);
+        return link_pass(lib, query, rr, scope, &[], false, &mut cache);
     }
-    let first = link_pass(lib, query, None, scope, &[], false);
-    let second = link_pass(lib, query, rr, scope, &first, false);
+    let first = link_pass(lib, query, None, scope, &[], false, &mut cache);
+    let second = link_pass(lib, query, rr, scope, &first, false, &mut cache);
     // A name the reranker changed ("Python" the language) may change what the others mean ("Ruby").
     let same = |a: &[Entity], b: &[Entity]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.pack, x.article.id) == (y.pack, y.article.id));
-    if second.len() < 2 || same(&first, &second) { second } else { link_pass(lib, query, rr, scope, &second, false) }
+    if second.len() < 2 || same(&first, &second) { second } else { link_pass(lib, query, rr, scope, &second, false, &mut cache) }
 }
 
 /// The things a comparison names in lowercase ("Compare lions and tigers"): common nouns read as names, kept
 /// when they share a Wikidata class with another one, so "population" drops out of "the population of malta
 /// and cyprus".
 pub fn compared_things(lib: &Library, query: &str, rr: Option<&Reranker>, scope: &[String]) -> Vec<Entity> {
-    let found = link_pass(lib, query, rr, scope, &[], true);
-    let kinds: Vec<HashSet<String>> = found.iter().map(|e| instance_of(lib, scope, &e.article)).collect();
+    let mut cache = LinkCache::default();
+    let found = link_pass(lib, query, rr, scope, &[], true, &mut cache);
+    let kinds: Vec<HashSet<String>> = found.iter().map(|e| cache.instance_of(lib, scope, &e.article)).collect();
     let paired = |i: usize| (0..kinds.len()).any(|j| j != i && kind_match(&kinds[i], &kinds[j]) > 0.0);
     found.into_iter().enumerate().filter(|(i, _)| paired(*i)).map(|(_, e)| e).collect()
 }
 
 /// `common_nouns` reads lowercase words as names in any message, through any redirect ("baking soda" → Sodium
 /// bicarbonate), and keeps more than three of them; `compared_things` then filters them by class.
-fn link_pass(lib: &Library, query: &str, rr: Option<&Reranker>, scope: &[String], context: &[Entity], common_nouns: bool) -> Vec<Entity> {
+fn link_pass(lib: &Library, query: &str, rr: Option<&Reranker>, scope: &[String], context: &[Entity], common_nouns: bool, cache: &mut LinkCache) -> Vec<Entity> {
     let kinds: Vec<(String, HashSet<String>)> =
-        context.iter().map(|e| (e.surface.to_lowercase(), instance_of(lib, scope, &e.article))).filter(|(_, k)| !k.is_empty()).collect();
+        context.iter().map(|e| (e.surface.to_lowercase(), cache.instance_of(lib, scope, &e.article))).filter(|(_, k)| !k.is_empty()).collect();
     let toks: Vec<&str> = query
         .split(|c: char| c.is_whitespace() || matches!(c, '?' | '!' | ',' | ';' | ':' | '"'))
         .filter(|t| !t.is_empty())
@@ -143,22 +191,14 @@ fn link_pass(lib: &Library, query: &str, rr: Option<&Reranker>, scope: &[String]
             let norm = normalize_title(&surface);
             // "US" means the country, not the film "Us": all-caps codes resolve by their exact key first.
             let code = n == 1 && (2..=5).contains(&surface.len()) && surface.chars().all(|c| c.is_ascii_uppercase());
-            let lookup = |f: &dyn Fn(&Pack) -> Option<Article>| {
-                lib.scoped(scope).filter_map(|(pi, p)| f(p).map(|a| (pi, a))).max_by_key(|(_, a)| a.popularity)
-            };
-            let by_title = || lookup(&|p| p.meta.lookup_title(&norm).ok().flatten());
-            let best = if code { lookup(&|p| p.meta.lookup_code(&surface).ok().flatten()).or_else(by_title) } else { by_title() };
+            let best = if code { cache.lookup_code(lib, scope, &surface).or_else(|| cache.lookup_title(lib, scope, &norm)) } else { cache.lookup_title(lib, scope, &norm) };
             let lowercase = !surface.chars().any(char::is_uppercase);
             // A span that starts lowercase reaches a title that shares one of its words ("population of Japan");
             // other redirects only from a span holding a name, when the reranker ties them to the question
             // ("capital of Hungary" → Budapest, not "live in Canada" → Billy Bragg discography or "version" → DR-DOS).
             let named = span.iter().any(|w| w.chars().any(char::is_uppercase));
-            let about = |a: &Article| {
-                let doc = format!("{}: {}", a.title, a.oneliner.as_deref().unwrap_or(""));
-                rr.is_some_and(|rr| rr.score(query, &[doc]).is_ok_and(|s| s.first().is_some_and(|&s| s >= REDIRECT_MIN_SCORE)))
-            };
-            let best = best.filter(|(_, a)| {
-                common_nouns || first.chars().any(char::is_uppercase) || shares_word(&norm, &a.title) || (named && about(a))
+            let best = best.filter(|(pi, a)| {
+                common_nouns || first.chars().any(char::is_uppercase) || shares_word(&norm, &a.title) || (named && cache.about(rr, query, *pi, a))
             });
             // Lowercase phrases ("light bulb", "northern lights") are common nouns: they never resolve to a
             // qualified title like "Light Bulb (Abbott Elementary)". A capitalized name with no article of
@@ -166,11 +206,15 @@ fn link_pass(lib: &Library, query: &str, rr: Option<&Reranker>, scope: &[String]
             let best = best.or_else(|| {
                 let variant = format!("{norm} (");
                 (!lowercase && !code)
-                    .then(|| lookup(&|p| p.meta.candidates(&norm, 6).ok()?.into_iter().find(|a| normalize_title(&a.title).starts_with(&variant))))
+                    .then(|| {
+                        lib.scoped(scope)
+                            .filter_map(|(pi, p)| p.meta.candidates(&norm, 6).ok()?.into_iter().find(|a| normalize_title(&a.title).starts_with(&variant)).map(|a| (pi, a)))
+                            .max_by_key(|(_, a)| a.popularity)
+                    })
                     .flatten()
                     .filter(|(_, a)| {
-                        let views = |t: &str| lookup(&|p| p.meta.lookup_title(&normalize_title(t)).ok().flatten()).map(|(_, a)| a.popularity);
-                        !outweighed_by_parts(span, &views, a.popularity)
+                        let mut views = |t: &str| cache.lookup_title(lib, scope, &normalize_title(t)).map(|(_, a)| a.popularity);
+                        !outweighed_by_parts(span, &mut views, a.popularity)
                     })
             });
             let best = match (rr, best) {
@@ -178,7 +222,7 @@ fn link_pass(lib: &Library, query: &str, rr: Option<&Reranker>, scope: &[String]
                     let others = other_names(&toks, i..i + n);
                     let mine = surface.to_lowercase();
                     let kinds: HashSet<String> = kinds.iter().filter(|(s, _)| *s != mine).flat_map(|(_, k)| k.iter().cloned()).collect();
-                    disambiguate(lib, rr, query, &Mention { norm: &norm, lowercase, others: &others, kinds: &kinds }, b, scope)
+                    disambiguate(lib, rr, query, &Mention { norm: &norm, lowercase, others: &others, kinds: &kinds }, b, scope, cache)
                 }
                 (_, b) => b.filter(|(_, a)| !(lowercase && qualified(a))),
             };
@@ -189,7 +233,7 @@ fn link_pass(lib: &Library, query: &str, rr: Option<&Reranker>, scope: &[String]
             // "Should I Stay or Should I Go". Alone, that word names a thing when it is the article's own title ("Japan",
             // "Python (programming language)") or when the reranker ties the article to the question.
             let own_title = |a: &Article| normalize_title(a.title.split(" (").next().unwrap_or(&a.title)) == norm;
-            let best = best.filter(|(_, a)| n > 1 || i > 0 || rr.is_none() || own_title(a) || about(a));
+            let best = best.filter(|(pi, a)| n > 1 || i > 0 || rr.is_none() || own_title(a) || cache.about(rr, query, *pi, a));
             if let Some((pack, article)) = best {
                 used[i..i + n].iter_mut().for_each(|u| *u = true);
                 if !found.iter().any(|e| e.article.qid.is_some() && e.article.qid == article.qid) {
@@ -246,7 +290,7 @@ fn other_names(toks: &[&str], span: std::ops::Range<usize>) -> Vec<String> {
 
 /// A work named "X and Y" ("Venus and Mars (Wings album)") is not what the words "Venus and Mars" mean
 /// when each part has an article that more people read. `views` gives the views of a part's article.
-fn outweighed_by_parts(span: &[&str], views: &dyn Fn(&str) -> Option<u64>, work_views: u64) -> bool {
+fn outweighed_by_parts(span: &[&str], views: &mut dyn FnMut(&str) -> Option<u64>, work_views: u64) -> bool {
     let word = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
     let parts: Vec<String> = span.split(|w| STOPWORDS.contains(word(w).as_str())).map(|p| p.join(" ")).collect();
     parts.len() >= 2 && parts.iter().all(|p| views(p).is_some_and(|v| v > work_views))
@@ -295,14 +339,14 @@ fn kind_match(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
 /// Start from the most viewed same-name article (the primary topic), leave out rarely viewed ones
 /// (disambiguation stubs), and let the question's context override only by a clear reranker margin.
 /// A lowercase span (a common noun) rules out qualified titles; then nothing may be left.
-fn disambiguate(lib: &Library, rr: &Reranker, query: &str, m: &Mention, best: (u8, Article), scope: &[String]) -> Option<(u8, Article)> {
+fn disambiguate(lib: &Library, rr: &Reranker, query: &str, m: &Mention, best: (u8, Article), scope: &[String], cache: &mut LinkCache) -> Option<(u8, Article)> {
     let primary = (best.0, best.1.id);
     let mut cands = vec![best];
     for (pi, p) in lib.scoped(scope).filter(|(_, p)| is_wikipedia(&p.manifest.pack_id)) {
         // A sense that the first rows miss ("Ruby (programming language)" behind people named Ruby) joins
         // when its class matches the other names.
         let senses = if m.kinds.is_empty() { vec![] } else { p.meta.senses(m.norm, 12).unwrap_or_default() };
-        let senses = senses.into_iter().filter(|a| kind_match(&instance_of(lib, scope, a), m.kinds) > 0.0);
+        let senses: Vec<Article> = senses.into_iter().filter(|a| kind_match(&cache.instance_of(lib, scope, a), m.kinds) > 0.0).collect();
         for a in p.meta.candidates(m.norm, 6).unwrap_or_default().into_iter().chain(senses) {
             if !cands.iter().any(|(cp, c)| *cp == pi && c.id == a.id) {
                 cands.push((pi, a));
@@ -334,7 +378,7 @@ fn disambiguate(lib: &Library, rr: &Reranker, query: &str, m: &Mention, best: (u
         .iter()
         .zip(&cands)
         .map(|(s, (pi, a))| {
-            let kind = if m.kinds.is_empty() { 0.0 } else { KIND_BONUS * kind_match(&instance_of(lib, scope, a), m.kinds) };
+            let kind = if m.kinds.is_empty() { 0.0 } else { KIND_BONUS * kind_match(&cache.instance_of(lib, scope, a), m.kinds) };
             let prior = if same_name(*pi, a) { VIEWS_PRIOR * (views(a) / views(&cands[0].1)).ln().min(0.0) } else { 0.0 };
             s + kind + prior
         })

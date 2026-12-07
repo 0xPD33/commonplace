@@ -134,7 +134,7 @@ pub struct Retriever<'a> {
 
 impl Retriever<'_> {
     /// Step 1: sparse and dense search in parallel. One list per pack, best first.
-    fn search(&self, query: &str, st: &mut RetrievalStats) -> Result<(Vec<(u8, Vec<(u32, f32)>)>, Vec<(u8, Vec<(u32, f32)>)>)> {
+    pub(crate) fn search(&self, query: &str, st: &mut RetrievalStats) -> Result<(Vec<(u8, Vec<(u32, f32)>)>, Vec<(u8, Vec<(u32, f32)>)>)> {
         let (sparse, dense) = std::thread::scope(|sc| {
             let sparse = sc.spawn(|| {
                 let t = Instant::now();
@@ -188,12 +188,24 @@ impl Retriever<'_> {
     /// fused hits.
     pub fn fused(&self, query: &str, entities: &[Entity], st: &mut RetrievalStats) -> Result<Vec<Hit>> {
         let (sparse, dense) = self.search(query, st)?;
+        self.fused_from(&sparse, &dense, query, entities, st)
+    }
+
+    /// Steps 2-4 from precomputed sparse and dense lists (so `search` can overlap with entity linking).
+    pub(crate) fn fused_from(
+        &self,
+        sparse: &fusion::Lists,
+        dense: &fusion::Lists,
+        query: &str,
+        entities: &[Entity],
+        st: &mut RetrievalStats,
+    ) -> Result<Vec<Hit>> {
         let t = Instant::now();
-        let cands = self.candidates(&sparse, &dense, entities);
+        let cands = self.candidates(sparse, dense, entities);
         let learned = self.s.fusion == Fusion::Learned;
         let fused: HashMap<(u8, u32), f32> = if learned {
             // The scorer saw only the candidates near a list's top in training (`candidate_dump`).
-            let (ctx, m) = (fusion::Ctx::new(self.lib, query, &sparse, &dense), fusion::Model::get());
+            let (ctx, m) = (fusion::Ctx::new(self.lib, query, sparse, dense), fusion::Model::get());
             Self::near_top(&cands, fusion::DEPTH).into_iter().map(|(k, c)| (*k, m.cheap_score(&fusion::cheap(k.0, c, &ctx)))).collect()
         } else {
             cands.iter().map(|(k, c)| (*k, c.rrf)).collect()

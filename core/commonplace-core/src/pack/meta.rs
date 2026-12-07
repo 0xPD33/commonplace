@@ -35,7 +35,11 @@ pub struct MetaDb {
     conn: Mutex<Connection>,
 }
 
-const ARTICLE_COLS: &str = "id, title, qid, popularity, url_title, oneliner, first_passage, n_passages";
+const SQL_BY_ID: &str = "SELECT id, title, qid, popularity, url_title, oneliner, first_passage, n_passages FROM articles WHERE id = ?";
+const SQL_BY_TITLE: &str = "SELECT id, title, qid, popularity, url_title, oneliner, first_passage, n_passages FROM articles WHERE title_norm = ? ORDER BY popularity DESC LIMIT 1";
+const SQL_BY_REDIRECT: &str = "SELECT a.id, a.title, a.qid, a.popularity, a.url_title, a.oneliner, a.first_passage, a.n_passages FROM redirects r JOIN articles a ON a.id = r.article_id WHERE r.from_norm = ?";
+const SQL_CANDIDATES: &str = "SELECT id, title, qid, popularity, url_title, oneliner, first_passage, n_passages FROM articles WHERE title_norm = ?1 OR (title_norm > ?1 || ' ' AND title_norm < ?1 || ' ~') ORDER BY popularity DESC LIMIT ?2";
+const SQL_SENSES: &str = "SELECT id, title, qid, popularity, url_title, oneliner, first_passage, n_passages FROM articles WHERE title_norm = ?1 OR (title_norm >= ?1 || ' (' AND title_norm < ?1 || ' )') ORDER BY popularity DESC LIMIT ?2";
 
 fn row_article(r: &rusqlite::Row) -> rusqlite::Result<Article> {
     Ok(Article {
@@ -59,12 +63,12 @@ impl MetaDb {
 
     pub fn article(&self, id: u32) -> Result<Option<Article>> {
         let c = self.conn.lock().unwrap();
-        Ok(c.query_row(&format!("SELECT {ARTICLE_COLS} FROM articles WHERE id = ?"), [id], row_article).optional()?)
+        Ok(c.prepare_cached(SQL_BY_ID)?.query_row([id], row_article).optional()?)
     }
 
     pub fn articles(&self, ids: &[u32]) -> Result<Vec<Article>> {
         let c = self.conn.lock().unwrap();
-        let mut st = c.prepare_cached(&format!("SELECT {ARTICLE_COLS} FROM articles WHERE id = ?"))?;
+        let mut st = c.prepare_cached(SQL_BY_ID)?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(a) = st.query_row([id], row_article).optional()? {
@@ -77,29 +81,18 @@ impl MetaDb {
     /// Resolve a normalized title (or redirect) to the most popular matching article.
     pub fn lookup_title(&self, norm: &str) -> Result<Option<Article>> {
         let c = self.conn.lock().unwrap();
-        let direct = c
-            .prepare_cached(&format!("SELECT {ARTICLE_COLS} FROM articles WHERE title_norm = ? ORDER BY popularity DESC LIMIT 1"))?
-            .query_row([norm], row_article)
-            .optional()?;
+        let direct = c.prepare_cached(SQL_BY_TITLE)?.query_row([norm], row_article).optional()?;
         if direct.is_some() {
             return Ok(direct);
         }
-        Ok(c.prepare_cached(&format!(
-            "SELECT {} FROM redirects r JOIN articles a ON a.id = r.article_id WHERE r.from_norm = ?",
-            ARTICLE_COLS.split(", ").map(|c| format!("a.{c}")).collect::<Vec<_>>().join(", ")
-        ))?
-        .query_row([norm], row_article)
-        .optional()?)
+        Ok(c.prepare_cached(SQL_BY_REDIRECT)?.query_row([norm], row_article).optional()?)
     }
 
     /// Articles a surface form may mean: the exact title, "X (…)" and "X …" titles ("Amazon River"),
     /// most popular first. Used to disambiguate with the question as context.
     pub fn candidates(&self, norm: &str, limit: usize) -> Result<Vec<Article>> {
         let c = self.conn.lock().unwrap();
-        let mut st = c.prepare_cached(&format!(
-            "SELECT {ARTICLE_COLS} FROM articles WHERE title_norm = ?1 OR (title_norm > ?1 || ' ' AND title_norm < ?1 || ' ~')
-             ORDER BY popularity DESC LIMIT ?2"
-        ))?;
+        let mut st = c.prepare_cached(SQL_CANDIDATES)?;
         let rows = st.query_map(rusqlite::params![norm, limit as i64], row_article)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -108,10 +101,7 @@ impl MetaDb {
     /// and works named X ("Ruby Rose") are viewed more and fill its first rows.
     pub fn senses(&self, norm: &str, limit: usize) -> Result<Vec<Article>> {
         let c = self.conn.lock().unwrap();
-        let mut st = c.prepare_cached(&format!(
-            "SELECT {ARTICLE_COLS} FROM articles WHERE title_norm = ?1 OR (title_norm >= ?1 || ' (' AND title_norm < ?1 || ' )')
-             ORDER BY popularity DESC LIMIT ?2"
-        ))?;
+        let mut st = c.prepare_cached(SQL_SENSES)?;
         let rows = st.query_map(rusqlite::params![norm, limit as i64], row_article)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -119,12 +109,7 @@ impl MetaDb {
     /// Resolve an all-caps code ("US", "UK") through its case-sensitive redirect key.
     pub fn lookup_code(&self, code: &str) -> Result<Option<Article>> {
         let c = self.conn.lock().unwrap();
-        Ok(c.prepare_cached(&format!(
-            "SELECT {} FROM redirects r JOIN articles a ON a.id = r.article_id WHERE r.from_norm = ?",
-            ARTICLE_COLS.split(", ").map(|c| format!("a.{c}")).collect::<Vec<_>>().join(", ")
-        ))?
-        .query_row([code], row_article)
-        .optional()?)
+        Ok(c.prepare_cached(SQL_BY_REDIRECT)?.query_row([code], row_article).optional()?)
     }
 }
 

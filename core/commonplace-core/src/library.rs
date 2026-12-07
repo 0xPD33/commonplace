@@ -102,6 +102,7 @@ impl Library {
 
         let mut lib =
             Library { root: root.to_path_buf(), packs: vec![], wikidata: None, models: vec![], embedder: None, skipped: vec![], disabled: vec![] };
+        let mut to_open: Vec<(PathBuf, Manifest)> = Vec::new();
         for (path, m) in manifests {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let m = match m {
@@ -121,30 +122,53 @@ impl Library {
             }
             match m.pack_type {
                 PackType::Model => lib.models.push(ModelPack { dir: path, manifest: m }),
-                PackType::Wikidata => match WikidataDb::open(&path.join("wikidata.sqlite")) {
-                    Ok(db) => lib.wikidata = Some((m, db)),
-                    Err(e) => lib.skipped.push((m.pack_id.clone(), format!("{e:#}"))),
-                },
-                PackType::Knowledge => {
+                PackType::Wikidata | PackType::Knowledge => to_open.push((path, m)),
+            }
+        }
+        // Open knowledge and Wikidata packs in parallel, then commit them in sorted order so embedder
+        // compatibility and pack indices stay deterministic.
+        use rayon::prelude::*;
+        enum Opened {
+            Wikidata(Manifest, Result<WikidataDb>),
+            Knowledge(Manifest, Result<Pack>),
+        }
+        let opened: Vec<Opened> = to_open
+            .into_par_iter()
+            .map(|(path, m)| match m.pack_type {
+                PackType::Wikidata => {
+                    let db = WikidataDb::open(&path.join("wikidata.sqlite"));
+                    Opened::Wikidata(m, db)
+                }
+                _ => {
+                    let p = Pack::open(&path);
+                    Opened::Knowledge(m, p)
+                }
+            })
+            .collect();
+        for item in opened {
+            match item {
+                Opened::Wikidata(m, Ok(db)) => lib.wikidata = Some((m, db)),
+                Opened::Wikidata(m, Err(e)) => lib.skipped.push((m.pack_id, format!("{e:#}"))),
+                Opened::Knowledge(m, res) => {
                     if !m.user_document
                         && let (Some(have), Some(e)) = (&lib.embedder, &m.embedder)
                         && have != e
                     {
-                        lib.skipped.push((m.pack_id.clone(), "embedder differs from the installed packs".into()));
+                        lib.skipped.push((m.pack_id, "embedder differs from the installed packs".into()));
                         continue;
                     }
                     if lib.packs.len() >= u8::MAX as usize {
-                        lib.skipped.push((m.pack_id.clone(), "too many packs".into()));
+                        lib.skipped.push((m.pack_id, "too many packs".into()));
                         continue;
                     }
-                    match Pack::open(&path) {
+                    match res {
                         Ok(p) => {
                             if lib.embedder.is_none() && !p.manifest.user_document {
                                 lib.embedder = p.manifest.embedder.clone();
                             }
                             lib.packs.push(p);
                         }
-                        Err(e) => lib.skipped.push((m.pack_id.clone(), format!("{e:#}"))),
+                        Err(e) => lib.skipped.push((m.pack_id, format!("{e:#}"))),
                     }
                 }
             }

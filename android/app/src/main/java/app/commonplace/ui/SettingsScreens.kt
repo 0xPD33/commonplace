@@ -37,8 +37,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -287,8 +289,11 @@ private fun SwitchRow(label: String, value: Boolean, hint: String? = null, onCha
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun LabeledSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, steps: Int, shown: String, onChange: (Float) -> Unit) {
+    val state = rememberSliderState(value, steps, trackRange = range)
+    LaunchedEffect(value) { if (state.value != value) state.value = value }
     Column(Modifier.padding(vertical = 4.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
@@ -296,10 +301,8 @@ private fun LabeledSlider(label: String, value: Float, range: ClosedFloatingPoin
         }
         // Tick marks crowd the track at 10+ steps; the value label already shows the step.
         Slider(
-            value = value,
+            state = state,
             onValueChange = onChange,
-            valueRange = range,
-            steps = steps,
             colors = SliderDefaults.colors(activeTickColor = Color.Transparent, inactiveTickColor = Color.Transparent),
         )
     }

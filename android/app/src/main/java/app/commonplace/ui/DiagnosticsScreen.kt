@@ -1,6 +1,7 @@
 package app.commonplace.ui
 
 import android.app.ActivityManager
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -53,11 +54,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
@@ -285,7 +286,7 @@ private fun libraryLine(lib: LibraryInfo?): String {
 fun DiagnosticsScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
     val holder = (ctx.applicationContext as CommonplaceApp).engine
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     val model by holder.model.collectAsState()
     val lib by holder.library.collectAsState()
@@ -545,7 +546,7 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
                     }
                     Spacer(Modifier.height(16.dp))
                     Button(
-                        onClick = { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, githubUri(app, ram, speed, accuracy))) } },
+                        onClick = { try { ctx.startActivity(Intent(Intent.ACTION_VIEW, githubUri(app, ram, speed, accuracy))) } catch (_: Exception) {} },
                         modifier = Modifier.fillMaxWidth().testTag("github_report"),
                     ) { Text("Report on GitHub") }
                     Spacer(Modifier.height(8.dp))
@@ -563,8 +564,10 @@ fun DiagnosticsScreen(onBack: () -> Unit) {
                         }
                         OutlinedButton(
                             onClick = {
-                                clipboard.setText(AnnotatedString(reportText(app, ram, speed, accuracy)))
-                                copied = true
+                                scope.launch {
+                                    clipboard.setClipEntry(ClipData.newPlainText("Diagnostics report", reportText(app, ram, speed, accuracy)).toClipEntry())
+                                    copied = true
+                                }
                             },
                             modifier = Modifier.weight(1f).testTag("copy_report"),
                         ) {

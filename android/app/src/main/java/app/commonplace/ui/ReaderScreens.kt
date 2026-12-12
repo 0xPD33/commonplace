@@ -1,13 +1,14 @@
 package app.commonplace.ui
 
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -43,6 +44,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -143,7 +146,8 @@ private fun PassageBody(pad: PaddingValues, p: PassageView, highlight: String, o
 @Composable
 private fun SourceCredit(packTitle: String, attribution: String, license: String, url: String) {
     val ctx = LocalContext.current
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
     val c = MaterialTheme.colorScheme
     Surface(shape = MaterialTheme.shapes.medium, color = c.surfaceContainerLow, border = hairline(), modifier = Modifier.fillMaxWidth().testTag("source_credit")) {
         Column(Modifier.padding(16.dp)) {
@@ -158,9 +162,9 @@ private fun SourceCredit(packTitle: String, attribution: String, license: String
                     Text(url, style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace), color = c.primary, modifier = Modifier.testTag("source_url"))
                 }
                 Row {
-                    TextButton(onClick = { clipboard.setText(AnnotatedString(url)) }, modifier = Modifier.testTag("copy_url")) { Text("Copy link") }
+                    TextButton(onClick = { scope.launch { clipboard.setClipEntry(ClipData.newPlainText("Link", url).toClipEntry()) } }, modifier = Modifier.testTag("copy_url")) { Text("Copy link") }
                     TextButton(
-                        onClick = { runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } },
+                        onClick = { try { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) {} },
                         modifier = Modifier.testTag("open_url"),
                     ) { Text("Open in browser") }
                 }

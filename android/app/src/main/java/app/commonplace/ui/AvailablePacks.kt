@@ -17,9 +17,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,14 +45,17 @@ class PickFromDownloads : ActivityResultContracts.OpenMultipleDocuments() {
         )
 }
 
-/** The single-file picker for My documents, opened on the Downloads folder. */
-class PickDocument : ActivityResultContracts.OpenDocument() {
+/** The multi-file picker for My documents, opened on the Downloads folder. */
+class PickDocument : ActivityResultContracts.OpenMultipleDocuments() {
     override fun createIntent(context: Context, input: Array<String>) =
         super.createIntent(context, input).putExtra(
             DocumentsContract.EXTRA_INITIAL_URI,
             DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Download"),
         )
 }
+
+/** The SAF folder picker for linked document folders (such as an Obsidian vault or Syncthing folder). */
+class PickFolder : ActivityResultContracts.OpenDocumentTree()
 
 /** A pack, or a bundle. `installed` counts the packs of a bundle that are already on the phone. */
 @Composable
@@ -82,7 +86,10 @@ fun AvailableRow(p: CatalogPack, onClick: () -> Unit, installed: Int = 0, badge:
 fun PackSheet(p: CatalogPack, contents: List<String>, onDismiss: () -> Unit, onDownload: (String) -> Unit, onInstall: () -> Unit) {
     // The filled button is the next step: Download first, Install once the browser has the file.
     var started by rememberSaveable { mutableStateOf(false) }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
+    ) {
         ClearSheetNavBar()
         // The sheet is its own window, so it needs its own testTagsAsResourceId (see MainActivity).
         Column(Modifier.semantics { testTagsAsResourceId = true }.padding(horizontal = 20.dp).padding(bottom = 24.dp).verticalScroll(rememberScrollState()).testTag("pack_sheet")) {

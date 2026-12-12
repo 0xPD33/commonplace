@@ -166,8 +166,8 @@ class LiteRtBackend(private val context: Context, private val modelPath: String,
     /** Stop the running generate. It may have closed its conversation in this moment, so a failure here means nothing. */
     fun cancelRunning() {
         cancelRequested = true
-        runCatching { running?.cancelProcess() }
-        runCatching { runningSession?.cancelProcess() }
+        try { running?.cancelProcess() } catch (_: Throwable) {}
+        try { runningSession?.cancelProcess() } catch (_: Throwable) {}
     }
 
     fun close() {

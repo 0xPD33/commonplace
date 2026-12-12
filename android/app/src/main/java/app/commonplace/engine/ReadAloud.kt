@@ -68,7 +68,11 @@ class ReadAloud(context: Context) {
             track
         }
         system?.stop()
-        t?.runCatching { pause(); flush() }
+        try {
+            t?.pause()
+            t?.flush()
+        } catch (_: Throwable) {
+        }
     }
 
     fun close() {

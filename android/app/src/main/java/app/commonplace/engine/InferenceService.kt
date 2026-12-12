@@ -91,7 +91,10 @@ class InferenceService : Service() {
         private const val RECHECK_MS = 30_000L
 
         fun start(context: Context) {
-            runCatching { context.startForegroundService(Intent(context, InferenceService::class.java)) }
+            try {
+                context.startForegroundService(Intent(context, InferenceService::class.java))
+            } catch (_: Exception) {
+            }
         }
 
         fun stop(context: Context) {

@@ -1,5 +1,6 @@
 package app.commonplace.ui
 
+import android.content.ClipData
 import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.AnimatedContent
@@ -73,6 +74,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.clickable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
@@ -80,10 +82,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
@@ -93,6 +95,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.commonplace.CommonplaceApp
+import kotlinx.coroutines.launch
 import uniffi.commonplace_ffi.AnswerCard
 import uniffi.commonplace_ffi.AnswerSegment
 import uniffi.commonplace_ffi.AskStage
@@ -590,12 +593,16 @@ fun SourcesRow(sources: List<SourceItem>, numbered: Boolean, onOpen: (OpenSource
 
 @Composable
 private fun AnswerActions(turn: Turn, onRetry: (() -> Unit)?, speaking: Boolean, onSpeak: () -> Unit) {
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val tint = MaterialTheme.colorScheme.onSurfaceVariant
     // The offset lines the first icon up with the answer text; an IconButton pads its 24 dp icon to 48 dp.
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.offset(x = (-12).dp)) {
-        IconButton(onClick = { clipboard.setText(AnnotatedString(shareText(turn, withQuestion = false))) }, modifier = Modifier.testTag("copy_answer")) {
+        IconButton(
+            onClick = { scope.launch { clipboard.setClipEntry(ClipData.newPlainText("Answer", shareText(turn, withQuestion = false)).toClipEntry()) } },
+            modifier = Modifier.testTag("copy_answer"),
+        ) {
             Icon(Icons.Outlined.ContentCopy, "Copy answer", Modifier.size(20.dp), tint = tint)
         }
         IconButton(

@@ -200,7 +200,7 @@ class EngineHolder(private val app: Application) {
             try {
                 if (useTpu) {
                     e.unloadModel()
-                    val lr = liteRt ?: LiteRtBackend(app, litePack!!.filePath, prefs.speculative).also { liteRt = it }
+                    val lr = liteRt ?: LiteRtBackend(app, litePack.filePath, prefs.speculative).also { liteRt = it }
                     markLoading(litePack.filePath)
                     try {
                         lr.initialize()
@@ -208,7 +208,7 @@ class EngineHolder(private val app: Application) {
                         loadingMarker.delete()
                     }
                     e.setForeignLlm(lr, litePack.filePath)
-                    _model.value = ModelState.Loaded(litePack!!.kind, lr.id(), Backend.Tpu)
+                    _model.value = ModelState.Loaded(litePack.kind, lr.id(), Backend.Tpu)
                 } else {
                     liteRt?.close()
                     liteRt = null
@@ -245,7 +245,10 @@ class EngineHolder(private val app: Application) {
 
     /** A full disk must not stop a load that needs no disk; the marker is only a safety net. */
     private fun markLoading(path: String) {
-        runCatching { loadingMarker.writeText(path) }
+        try {
+            loadingMarker.writeText(path)
+        } catch (_: Exception) {
+        }
     }
 
     /** A user or an update can also end the process during a load. Only a crash or low memory counts against the model. */

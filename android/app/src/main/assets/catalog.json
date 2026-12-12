@@ -1,6 +1,6 @@
 {
   "catalog_version": 1,
-  "tag": "packs-2026-11",
+  "tag": "packs-2026-12",
   "repo": "0xPD33/commonplace-packs",
   "bundles": [
     {
@@ -225,16 +225,17 @@
       "snapshot": "",
       "license": "Apache-2.0",
       "attribution": "litert-community/gemma-4-E2B-it-litert-lm",
+      "build_date": "2026-12-12",
       "replaces": [],
       "recommended": false,
-      "download_bytes": 3113562624,
-      "installed_bytes": 3113558059,
+      "download_bytes": 3206317056,
+      "installed_bytes": 3206312128,
       "files": [
         {
           "name": "gemma4-e2b-npu.tar",
-          "bytes": 3113562624,
-          "sha256": "eafbf39535a74972ab4da1e05dfff69edaf67f8f58b7d8f229ff9b308dccaa17",
-          "url": "https://huggingface.co/datasets/0xPD33/commonplace-packs/resolve/main/packs-2026-09/gemma4-e2b-npu.tar?download=true"
+          "bytes": 3206317056,
+          "sha256": "0c5cdfded729e56a9a66b52866c368a3f745247adb30fc50d7c808b971d1403c",
+          "url": "https://huggingface.co/datasets/0xPD33/commonplace-packs/resolve/main/packs-2026-12/gemma4-e2b-npu.tar?download=true"
         }
       ],
       "chip": "Tensor G5"

@@ -77,7 +77,9 @@ import app.commonplace.CommonplaceApp
 import app.commonplace.engine.Catalog
 import app.commonplace.engine.CatalogPack
 import app.commonplace.engine.DocumentText
+import app.commonplace.engine.FolderSync
 import app.commonplace.engine.ModelState
+import app.commonplace.engine.SyncOutcome
 import app.commonplace.engine.answers
 import app.commonplace.engine.Prefs
 import app.commonplace.engine.SelectedFile
@@ -112,10 +114,17 @@ private val importState = ImportState()
 
 private const val WIKIDATA = "wikidata-facts"
 private const val NOT_FROM_CATALOG = "not from the app's catalog"
-private val DOCUMENT_TYPES = arrayOf("application/pdf", "text/plain", "text/markdown")
+private val DOCUMENT_TYPES = arrayOf(
+    "application/pdf",
+    "application/epub+zip",
+    "text/html",
+    "application/xhtml+xml",
+    "text/plain",
+    "text/markdown",
+)
 // A browser saves a second download of `x.tar` as `x (1).tar`; the catalog knows only `x.tar`.
 private val BROWSER_COPY = Regex("""\s?\(\d+\)(?=\.tar$|\.pack\.json$)""")
-private const val PDF_NEEDS_ANDROID_15 = "PDF import needs Android 15 or later. Text and Markdown files still work."
+private const val PDF_NEEDS_ANDROID_15 = "PDF import needs Android 15 or later. EPUB, HTML, text and Markdown files still work."
 
 /** Room to leave free, so that the phone and the app's own saves still work after an install. */
 private const val STORAGE_MARGIN = 500_000_000L
@@ -145,6 +154,10 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     /** The state a switch was just set to, shown until the engine has reloaded the library. */
     val toggling = mutableStateMapOf<String, Boolean>()
 
+    /** Linked SAF folders persisted in `watched_folders.json`. */
+    var watchedFolders by mutableStateOf(FolderSync.load(app))
+        private set
+
     /**
      * Ask Android for the room, which can also clear other apps' caches. On a phone with too little, this stops the
      * install before it copies anything.
@@ -171,13 +184,14 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
             val selected = uris.map { uri ->
                 var name = uri.lastPathSegment ?: "part"
                 var size = 0L
-                runCatching {
+                try {
                     cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
                         if (c.moveToFirst()) {
                             name = c.getString(0) ?: name
                             size = c.getLong(1)
                         }
                     }
+                } catch (_: Exception) {
                 }
                 SelectedFile(uri, name.replace(BROWSER_COPY, ""), size)
             }
@@ -222,7 +236,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
                     engine.importPack(parts, job.packIds, listener)
                 }
                 holder.installEnded()
-                opened.forEach { runCatching { it.second.close() } }
+                opened.forEach { try { it.second.close() } catch (_: Exception) {} }
                 result.onSuccess {
                     installed += it
                     sources += job.files.map { f -> f.handle to f.size }
@@ -262,7 +276,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         toggling[packId] = enabled
         holder.scope.launch {
             val r = runCatching { holder.awaitEngine().setPackEnabled(packId, enabled) }
-            runCatching { holder.refreshLibrary() }
+            try { holder.refreshLibrary() } catch (_: Exception) {}
             withContext(Dispatchers.Main) {
                 if (toggling[packId] == enabled) toggling.remove(packId)
                 r.onFailure { snackbar = "Could not switch $title: ${reason(it)}" }
@@ -274,29 +288,97 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
         getApplication<Application>().contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
     }.getOrNull() ?: "this file"
 
-    /** Extract the text of a PDF, TXT or MD file and index it as a pack on the phone. */
-    fun addDocument(uri: Uri) {
-        if (import.running) return
+    /** Extract the text of one or more supported files and index each as a pack on the phone. */
+    fun addDocument(uri: Uri) = addDocuments(listOf(uri))
+
+    fun addDocuments(uris: List<Uri>) {
+        if (uris.isEmpty() || import.running) return
         import.running = true
         import.passages = true
         problems = emptyList()
         val cr = getApplication<Application>().contentResolver
         holder.scope.launch {
-            var name = uri.lastPathSegment ?: "document"
-            var size = 0L
-            runCatching {
-                cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
-                    if (c.moveToFirst()) {
-                        name = c.getString(0) ?: name
-                        size = c.getLong(1)
+            val failed = mutableListOf<String>()
+            var added = 0
+            var lastTitle = ""
+            for (uri in uris) {
+                var name = uri.lastPathSegment ?: "document"
+                var size = 0L
+                try {
+                    cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            name = c.getString(0) ?: name
+                            size = c.getLong(1)
+                        }
                     }
+                } catch (_: Exception) {
+                }
+                val title = name.substringBeforeLast('.').ifBlank { name }
+                lastTitle = title
+                withContext(Dispatchers.Main) {
+                    import.done = 0
+                    import.total = 0
+                    import.message = "Indexing $title…"
+                    import.finishedParts.clear()
+                }
+                val listener = object : ImportListener {
+                    override fun onProgress(bytesDone: ULong, bytesTotal: ULong) {
+                        holder.scope.launch(Dispatchers.Main) {
+                            import.done = bytesDone.toLong()
+                            import.total = bytesTotal.toLong()
+                        }
+                    }
+
+                    override fun onPartDone(name: String) {}
+
+                    override fun onPack(packId: String) {}
+                }
+                holder.installStarted(title)
+                val result = runCatching {
+                    require(size <= DocumentText.MAX_BYTES) { "$name is larger than 50 MB." }
+                    val pages = DocumentText.extractPages(cr, uri, name)
+                    holder.awaitEngine().addDocument(title, pages, listener)
+                }
+                holder.installEnded()
+                result.exceptionOrNull()?.let { failed.add("$title: ${reason(it)}") } ?: run { added++ }
+            }
+            withContext(Dispatchers.Main) {
+                import.running = false
+                if (failed.isNotEmpty() && uris.size > 1) problems = failed
+                snackbar = when {
+                    uris.size == 1 && added == 1 -> "Added $lastTitle"
+                    uris.size == 1 -> failed.firstOrNull()?.substringAfter(": ") ?: "Could not add $lastTitle"
+                    added == 0 -> "No documents added"
+                    failed.isEmpty() -> "Added $added documents"
+                    else -> "Added $added of ${uris.size} documents"
                 }
             }
-            val title = name.substringBeforeLast('.').ifBlank { name }
+            holder.refreshLibrary()
+        }
+    }
+
+    /** Link a SAF folder and index its supported files into one multi-document pack. */
+    fun linkFolder(treeUri: Uri) {
+        if (import.running) return
+        val ctx = getApplication<Application>()
+        val folder = FolderSync.register(ctx, treeUri)
+        watchedFolders = FolderSync.load(ctx)
+        syncFolder(folder.packId)
+    }
+
+    /** Scan a linked folder and re-index it only if files were added, changed, or removed. */
+    fun syncFolder(packId: String) {
+        if (import.running) return
+        val ctx = getApplication<Application>()
+        val folder = FolderSync.load(ctx).firstOrNull { it.packId == packId } ?: return
+        import.running = true
+        import.passages = true
+        problems = emptyList()
+        holder.scope.launch {
             withContext(Dispatchers.Main) {
                 import.done = 0
                 import.total = 0
-                import.message = "Indexing $title…"
+                import.message = "Scanning ${folder.name}…"
                 import.finishedParts.clear()
             }
             val listener = object : ImportListener {
@@ -311,24 +393,40 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
                 override fun onPack(packId: String) {}
             }
-            holder.installStarted(title)
+            val packExists = holder.library.value?.packs?.any { it.packId == folder.packId } == true
+            holder.installStarted(folder.name)
             val result = runCatching {
-                require(size <= DocumentText.MAX_BYTES) { "$name is larger than 50 MB." }
-                val isPdf = cr.getType(uri) == "application/pdf" || name.endsWith(".pdf", ignoreCase = true)
-                val pages = if (isPdf) {
-                    require(DocumentText.pdfSupported) { PDF_NEEDS_ANDROID_15 }
-                    val fd = cr.openFileDescriptor(uri, "r") ?: error("Could not open $name.")
-                    fd.use { DocumentText.pdfPages(it) }
-                } else {
-                    val input = cr.openInputStream(uri) ?: error("Could not open $name.")
-                    input.use { DocumentText.textPages(it) }
-                }
-                holder.awaitEngine().addDocument(title, pages, listener)
+                val engine = holder.awaitEngine()
+                FolderSync.sync(
+                    context = ctx,
+                    engine = engine,
+                    folder = folder,
+                    packExists = packExists,
+                    onReading = { done, total, _ ->
+                        holder.scope.launch(Dispatchers.Main) {
+                            import.message = "Reading ${folder.name} ($done of $total)…"
+                        }
+                    },
+                    listener = listener,
+                )
             }
             holder.installEnded()
+            val refreshedFolders = FolderSync.load(ctx)
             withContext(Dispatchers.Main) {
+                watchedFolders = refreshedFolders
                 import.running = false
-                snackbar = result.fold({ "Added $title" }, { reason(it) })
+                snackbar = result.fold(
+                    onSuccess = { outcome ->
+                        when (outcome) {
+                            is SyncOutcome.UpToDate -> "${folder.name} is up to date (${outcome.fileCount} files)"
+                            is SyncOutcome.Synced -> {
+                                val skipNote = if (outcome.skipped > 0) ", ${outcome.skipped} skipped" else ""
+                                "Synced ${folder.name}: ${outcome.indexed} ${if (outcome.indexed == 1) "file" else "files"}$skipNote"
+                            }
+                        }
+                    },
+                    onFailure = { reason(it) },
+                )
             }
             holder.refreshLibrary()
         }
@@ -337,6 +435,12 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
     fun remove(packId: String, label: String = packId) = viewModelScope.launch(Dispatchers.IO) {
         val e = holder.engineOrNull ?: return@launch
         val r = runCatching { e.removePack(packId) }
+        if (r.isSuccess && packId.startsWith("folder-")) {
+            val ctx = getApplication<Application>()
+            FolderSync.unregister(ctx, packId)
+            val updated = FolderSync.load(ctx)
+            withContext(Dispatchers.Main) { watchedFolders = updated }
+        }
         holder.refreshLibrary()
         // Removing a model pack unloads that model in Rust; bring the Kotlin state and the fallback model in line.
         if (!e.modelStatus().loaded && holder.model.value is ModelState.Loaded) holder.reloadModel()
@@ -354,7 +458,7 @@ class LibraryViewModel(app: Application) : AndroidViewModel(app) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LibraryScreen(onBack: () -> Unit, onNotice: (String) -> Unit, onAskDocument: (String, String) -> Unit, vm: LibraryViewModel = viewModel(), moreFirst: Boolean = false) {
+fun LibraryScreen(onBack: () -> Unit, onNotice: (String) -> Unit, onAskDocuments: (List<String>, String) -> Unit, vm: LibraryViewModel = viewModel(), moreFirst: Boolean = false) {
     val ctx = LocalContext.current
     val holder = (ctx.applicationContext as CommonplaceApp).engine
     val lib by holder.library.collectAsState()
@@ -363,7 +467,8 @@ fun LibraryScreen(onBack: () -> Unit, onNotice: (String) -> Unit, onAskDocument:
     LaunchedEffect(vm.snackbar) { vm.snackbar?.let { snack.showSnackbar(it); vm.snackbar = null } }
     val catalog = remember { loadCatalog(ctx) }
     val picker = rememberLauncherForActivityResult(PickFromDownloads()) { vm.importUris(it, catalog) }
-    val docPicker = rememberLauncherForActivityResult(PickDocument()) { uri -> if (uri != null) vm.addDocument(uri) }
+    val docPicker = rememberLauncherForActivityResult(PickDocument()) { uris -> if (uris.isNotEmpty()) vm.addDocuments(uris) }
+    val folderPicker = rememberLauncherForActivityResult(PickFolder()) { uri -> if (uri != null) vm.linkFolder(uri) }
     var confirmRemove by remember { mutableStateOf<String?>(null) }
     var detail by remember { mutableStateOf<CatalogPack?>(null) }
     val installedIds = remember(lib) { lib?.let(::installedIds).orEmpty() }
@@ -463,22 +568,42 @@ fun LibraryScreen(onBack: () -> Unit, onNotice: (String) -> Unit, onAskDocument:
                         onVerify = { vm.verify(WIKIDATA, "Wikidata facts") }, onRemove = { confirmRemove = WIKIDATA }, onNotice = { onNotice(WIKIDATA) })
                 }
             }
-            item { SectionLabel("My documents", Modifier.padding(top = 12.dp)) }
+            item {
+                val enabledDocs = documents.filter { vm.toggling[it.packId] ?: it.enabled }
+                Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SectionLabel("My documents", Modifier.weight(1f))
+                    if (enabledDocs.size >= 2) {
+                        TextButton(
+                            onClick = { onAskDocuments(enabledDocs.map { it.packId }, "My documents") },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.testTag("ask_all_documents"),
+                        ) { Text("Ask all") }
+                    }
+                }
+            }
             if (documents.isEmpty()) {
-                item { InfoNote("Add a PDF, text or Markdown file. The phone indexes it and searches it like any pack. The file stays on the phone.") }
+                item { InfoNote("Add a PDF, EPUB, HTML, text or Markdown file, or link a folder such as an Obsidian vault. Everything stays on the phone.") }
             }
             if (!DocumentText.pdfSupported) item { InfoNote(PDF_NEEDS_ANDROID_15) }
             items(documents, key = { it.packId }) { p ->
+                val isFolder = vm.watchedFolders.any { it.packId == p.packId }
+                val facts = if (isFolder) {
+                    "${count(p.articles)} ${if (p.articles == 1UL) "file" else "files"} · ${count(p.passages)} ${if (p.passages == 1UL) "passage" else "passages"} · ${bytes(p.sizeBytes.toLong())}"
+                } else {
+                    "${count(p.passages)} ${if (p.passages == 1UL) "passage" else "passages"} · ${bytes(p.sizeBytes.toLong())}"
+                }
                 PackRow(
                     modifier = Modifier.animateItem(),
                     title = p.title,
-                    facts = "${count(p.passages)} ${if (p.passages == 1UL) "passage" else "passages"} · ${bytes(p.sizeBytes.toLong())}",
-                    details = listOf("added ${p.snapshotDate}"),
+                    facts = facts,
+                    details = listOf(if (isFolder) "linked folder · synced ${p.snapshotDate}" else "added ${p.snapshotDate}"),
                     enabled = vm.toggling[p.packId] ?: p.enabled,
                     onEnabled = { vm.setEnabled(p.packId, p.title, it) },
                     onVerify = { vm.verify(p.packId, p.title) },
                     onRemove = { confirmRemove = p.packId },
-                    onAsk = { onAskDocument(p.packId, p.title) },
+                    onAsk = { onAskDocuments(listOf(p.packId), p.title) },
+                    askLabel = if (isFolder) "Ask this folder" else "Ask this document",
+                    onSync = if (isFolder) ({ vm.syncFolder(p.packId) }) else null,
                 )
             }
             item {
@@ -486,11 +611,18 @@ fun LibraryScreen(onBack: () -> Unit, onNotice: (String) -> Unit, onAskDocument:
                 if (vm.import.running && vm.import.passages) {
                     ImportProgress(vm.import)
                 } else {
-                    OutlinedButton(
-                        onClick = { docPicker.launch(DOCUMENT_TYPES) },
-                        enabled = !vm.import.running,
-                        modifier = Modifier.fillMaxWidth().testTag("add_document"),
-                    ) { Text("Add document") }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { docPicker.launch(DOCUMENT_TYPES) },
+                            enabled = !vm.import.running,
+                            modifier = Modifier.weight(1f).testTag("add_document"),
+                        ) { Text("Add files") }
+                        OutlinedButton(
+                            onClick = { folderPicker.launch(null) },
+                            enabled = !vm.import.running,
+                            modifier = Modifier.weight(1f).testTag("link_folder"),
+                        ) { Text("Link folder") }
+                    }
                 }
             }
             item { SectionLabel("Models", Modifier.padding(top = 12.dp)) }
@@ -540,11 +672,20 @@ fun LibraryScreen(onBack: () -> Unit, onNotice: (String) -> Unit, onAskDocument:
     }
     confirmRemove?.let { id ->
         val doc = lib?.packs?.firstOrNull { it.packId == id && it.userDocument }
+        val isFolder = vm.watchedFolders.any { it.packId == id }
         val title = titleOf(id)
         AlertDialog(
             onDismissRequest = { confirmRemove = null },
             title = { Text("Remove $title?") },
-            text = { Text(if (doc != null) "This deletes the document's search index from the phone. The original file is not changed. You can add it again later." else "This deletes the pack from the phone. You can import it again later.") },
+            text = {
+                Text(
+                    when {
+                        isFolder -> "This removes the folder link and its search index from the phone. Your files in the folder are not changed."
+                        doc != null -> "This deletes the document's search index from the phone. The original file is not changed. You can add it again later."
+                        else -> "This deletes the pack from the phone. You can import it again later."
+                    },
+                )
+            },
             confirmButton = { TextButton(onClick = { vm.remove(id, title); confirmRemove = null }) { Text("Remove") } },
             dismissButton = { TextButton(onClick = { confirmRemove = null }) { Text("Cancel") } },
         )
@@ -628,8 +769,11 @@ private fun PackRow(
     onEnabled: (Boolean) -> Unit = {},
     /** Shows the pack's NOTICE.txt. `null` for documents, which have none. */
     onNotice: (() -> Unit)? = null,
-    /** "Ask this document": limits the next questions to this pack. */
+    /** "Ask this document" / "Ask this folder": limits the next questions to this pack. */
     onAsk: (() -> Unit)? = null,
+    askLabel: String = "Ask this document",
+    /** Optional sync action for linked folders. */
+    onSync: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     var menu by remember { mutableStateOf(false) }
@@ -642,8 +786,15 @@ private fun PackRow(
                     Text(facts, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
                 if (enabled == false) Text("Off: not searched", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (onAsk != null && enabled != false) {
-                    TextButton(onClick = onAsk, contentPadding = PaddingValues(0.dp), modifier = Modifier.testTag("ask_document")) { Text("Ask this document") }
+                if ((onAsk != null || onSync != null) && enabled != false) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (onAsk != null) {
+                            TextButton(onClick = onAsk, contentPadding = PaddingValues(0.dp), modifier = Modifier.testTag("ask_document")) { Text(askLabel) }
+                        }
+                        if (onSync != null) {
+                            TextButton(onClick = onSync, contentPadding = PaddingValues(0.dp), modifier = Modifier.testTag("sync_folder")) { Text("Sync") }
+                        }
+                    }
                 }
             }
             if (enabled != null) {
@@ -661,6 +812,7 @@ private fun PackRow(
                     }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                if (onSync != null) DropdownMenuItem(text = { Text("Sync folder") }, onClick = { menu = false; onSync() })
                 if (onNotice != null) DropdownMenuItem(text = { Text("View notice") }, onClick = { menu = false; onNotice() }, modifier = Modifier.testTag("view_notice"))
                 DropdownMenuItem(text = { Text("Check integrity") }, onClick = { menu = false; onVerify() })
                 DropdownMenuItem(text = { Text("Remove") }, onClick = { menu = false; onRemove() })

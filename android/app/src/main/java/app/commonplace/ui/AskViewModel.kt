@@ -3,6 +3,8 @@ package app.commonplace.ui
 import android.app.Application
 import android.os.Handler
 import android.os.Looper
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -94,8 +96,8 @@ class Turn(val query: String, val think: Boolean = false) {
     }
 }
 
-/** The one pack a question is limited to ("Ask this document"). */
-class AskScope(val packId: String, val title: String)
+/** The pack(s) a question is limited to ("Ask this document", "Ask this folder", or "My documents"). */
+class AskScope(val packIds: List<String>, val title: String)
 
 private const val MAX_DRAFT_CHARS = 1000
 /** The core's limit (`engine::MAX_QUESTION_CHARS`). */
@@ -113,14 +115,18 @@ class AskViewModel(app: Application, private val restored: SavedStateHandle) : A
     private val saved = Conversations(app)
     /** The file id of the conversation on screen; a new topic starts a new one. */
     private var conversationId: Long = restored[KEY_CONVERSATION] ?: System.currentTimeMillis()
-    private var draft by mutableStateOf(restored[KEY_ASKING] ?: restored[KEY_INPUT] ?: "")
+    val inputState = TextFieldState(initialText = restored[KEY_ASKING] ?: restored[KEY_INPUT] ?: "")
     var input: String
-        get() = draft
+        get() = inputState.text.toString()
         set(v) {
-            draft = v
-            // SavedStateHandle belongs to the main thread. Voice callbacks arrive there already (MicTranscriber default).
-            main.post { restored[KEY_INPUT] = v.take(MAX_QUESTION_CHARS) }
+            if (inputState.text.toString() != v) inputState.setTextAndPlaceCursorAtEnd(v)
+            saveInput(v)
         }
+
+    fun saveInput(v: String) {
+        // SavedStateHandle belongs to the main thread. Voice callbacks arrive there already (MicTranscriber default).
+        main.post { restored[KEY_INPUT] = v.take(MAX_QUESTION_CHARS) }
+    }
 
     /** The last answer could not be written to storage. It stays on screen. */
     var saveFailed by mutableStateOf(false)
@@ -152,12 +158,14 @@ class AskViewModel(app: Application, private val restored: SavedStateHandle) : A
         draftWaiting = true
     }
 
-    /** Limit the next questions to one pack. A conversation about the whole library starts over. */
-    fun searchOnly(packId: String, title: String) {
-        if (busy) return
+    /** Limit the next questions to specific pack(s). A conversation about the whole library starts over. */
+    fun searchOnly(packIds: List<String>, title: String) {
+        if (busy || packIds.isEmpty()) return
         newTopic()
-        scope = AskScope(packId, title)
+        scope = AskScope(packIds, title)
     }
+
+    fun searchOnly(packId: String, title: String) = searchOnly(listOf(packId), title)
 
     fun clearScope() {
         scope = null
@@ -283,7 +291,7 @@ class AskViewModel(app: Application, private val restored: SavedStateHandle) : A
         // Small talk carries nothing a later turn needs.
         val history = turns.filter { it.done && it.error == null && it.kind != TurnKind.CHAT }.takeLast(2).map { TurnRecord(it.query, it.answerText, it.sources) }
         val turn = Turn(query, think)
-        val packs = listOfNotNull(scope?.packId)
+        val packs = scope?.packIds.orEmpty()
         turns += turn
         restored[KEY_ASKING] = query
         holder.answering = true
@@ -323,7 +331,7 @@ class AskViewModel(app: Application, private val restored: SavedStateHandle) : A
                     // Settings can cancel an answer too, by a change of model. Its text may end anywhere.
                     if (result.cancelled) turn.stopped = true
                     // Only a question reads evidence; thinking adds its own reasoning time before the first word.
-                    result.timing?.takeIf { !think && result.kind == TurnKind.QUESTION }?.let { t -> t.ttftMs?.let { holder.prefs.noteRead(it - t.cardMs) } }
+                    result.timing.takeIf { !think && result.kind == TurnKind.QUESTION }?.let { t -> t.ttftMs?.let { holder.prefs.noteRead(it - t.cardMs) } }
                     persist()
                 }
             } catch (t: Throwable) {

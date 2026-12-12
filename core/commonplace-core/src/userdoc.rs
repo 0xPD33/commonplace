@@ -11,10 +11,12 @@ use crate::pack::{
 use crate::text::sentences;
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Largest document that is indexed.
+/// Largest single document that is indexed.
 pub const MAX_PASSAGES: usize = 5_000;
+/// Largest linked folder that is indexed as one pack.
+pub const MAX_COLLECTION_PASSAGES: usize = 25_000;
 const MIN_WORDS: usize = 80;
 const MAX_WORDS: usize = 220;
 const MERGE_MAX: usize = 260;
@@ -111,6 +113,12 @@ pub fn chunk(pages: &[String]) -> Vec<(usize, String)> {
     pages.iter().enumerate().flat_map(|(i, p)| pack_blocks(paragraphs(p)).into_iter().flat_map(split_oversized).map(move |t| (i + 1, t))).collect()
 }
 
+/// One file inside a linked folder pack.
+pub struct FolderDocument {
+    pub title: String,
+    pub pages: Vec<String>,
+}
+
 /// Build the pack of a document and install it into `<library_dir>/packs/`. Returns the pack id.
 /// `progress(done, total)` counts passages that are embedded. The caller reloads the library.
 pub fn build(library_dir: &Path, title: &str, pages: &[String], enc: &QueryEncoder, progress: &mut dyn FnMut(usize, usize)) -> Result<String> {
@@ -137,44 +145,126 @@ pub fn build(library_dir: &Path, title: &str, pages: &[String], enc: &QueryEncod
     let tmp = packs_dir.join(format!(".building-{pack_id}"));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    let res = write(&tmp, &pack_id, title, &passages, enc, progress).and_then(|()| Ok(std::fs::rename(&tmp, &dest)?));
+    let articles = vec![(title, passages)];
+    let res = write_articles(&tmp, &pack_id, title, &articles, enc, progress).and_then(|()| Ok(std::fs::rename(&tmp, &dest)?));
     if res.is_err() {
         let _ = std::fs::remove_dir_all(&tmp);
     }
     res.map(|()| pack_id)
 }
 
-fn write(out: &Path, pack_id: &str, title: &str, passages: &[(usize, String)], enc: &QueryEncoder, progress: &mut dyn FnMut(usize, usize)) -> Result<()> {
-    let n = passages.len();
+/// Build or replace a multi-document pack for a linked folder (`folder-<hash>`).
+/// Returns the moved-aside previous pack directory, if any, so the caller can remove it after reloading the library.
+pub fn build_folder(
+    library_dir: &Path,
+    pack_id: &str,
+    title: &str,
+    docs: &[FolderDocument],
+    enc: &QueryEncoder,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<Option<PathBuf>> {
+    ensure!(
+        pack_id.starts_with("folder-") && pack_id.len() > 7 && pack_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "invalid folder pack id"
+    );
+    let title = Some(title.trim()).filter(|t| !t.is_empty()).unwrap_or("Linked folder");
+    let mut articles: Vec<(&str, Vec<(usize, String)>)> = Vec::with_capacity(docs.len());
+    let mut total_passages = 0usize;
+    for d in docs {
+        let doc_title = Some(d.title.trim()).filter(|t| !t.is_empty()).unwrap_or("Untitled document");
+        let passages = chunk(&d.pages);
+        if passages.is_empty() {
+            continue;
+        }
+        total_passages += passages.len();
+        ensure!(
+            total_passages <= MAX_COLLECTION_PASSAGES,
+            "This folder is too large: over {MAX_COLLECTION_PASSAGES} passages. Link a smaller folder."
+        );
+        articles.push((doc_title, passages));
+    }
+    ensure!(!articles.is_empty(), "This folder has no supported files with searchable text.");
+
+    let packs_dir = Library::packs_dir(library_dir);
+    std::fs::create_dir_all(&packs_dir)?;
+    let dest = packs_dir.join(pack_id);
+    let tmp = packs_dir.join(format!(".building-{pack_id}"));
+    let old = packs_dir.join(format!(".old-{pack_id}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    if let Err(e) = write_articles(&tmp, pack_id, title, &articles, enc, progress) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+
+    let moved_old = if dest.exists() {
+        let _ = std::fs::remove_dir_all(&old);
+        std::fs::rename(&dest, &old)?;
+        Some(old)
+    } else {
+        None
+    };
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        if let Some(ref o) = moved_old {
+            let _ = std::fs::rename(o, &dest);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e.into());
+    }
+    Ok(moved_old)
+}
+
+fn write_articles(
+    out: &Path,
+    pack_id: &str,
+    pack_title: &str,
+    articles: &[(&str, Vec<(usize, String)>)],
+    enc: &QueryEncoder,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<()> {
+    let total: usize = articles.iter().map(|(_, p)| p.len()).sum();
     let date = pack::today();
 
-    // The document is one article, so its passages have consecutive ids and the article view shows all pages.
     let mut mw = MetaWriter::create(&out.join("meta.sqlite"))?;
-    let article = Article { id: 0, title: title.into(), qid: None, popularity: 0, url_title: None, oneliner: None, first_passage: 0, n_passages: n as u32 };
-    mw.add_article(&article, true)?;
-    mw.add_source(title, "", "user document", &date)?;
-    mw.finish()?;
-
-    // Too few samples to train a dictionary: frames use an empty one.
     let mut fw = frames::FrameWriter::create(&out.join("store"), Vec::new(), 15)?;
     let mut sw = SparseWriter::create(&out.join("tantivy"), 150_000_000)?;
-    for (i, (page, text)) in passages.iter().enumerate() {
-        let section = format!("p. {page}");
-        sw.add(i as u32, title, &section, text, "")?;
-        fw.push(PassageRecord { article_id: 0, ordinal: i as u16, section_path: section, text: text.clone() }.encode())?;
+    let mut texts: Vec<String> = Vec::with_capacity(total);
+    let mut pid = 0u32;
+
+    for (aid, (doc_title, passages)) in articles.iter().enumerate() {
+        let first_passage = pid;
+        let article = Article {
+            id: aid as u32,
+            title: (*doc_title).into(),
+            qid: None,
+            popularity: 0,
+            url_title: None,
+            oneliner: None,
+            first_passage,
+            n_passages: passages.len() as u32,
+        };
+        mw.add_article(&article, true)?;
+        for (ord, (page, text)) in passages.iter().enumerate() {
+            let section = format!("p. {page}");
+            sw.add(pid, doc_title, &section, text, "")?;
+            fw.push(PassageRecord { article_id: aid as u32, ordinal: ord.min(u16::MAX as usize) as u16, section_path: section, text: text.clone() }.encode())?;
+            texts.push(format!("{doc_title}\n{text}"));
+            pid += 1;
+        }
     }
+    mw.add_source(pack_title, "", "user document", &date)?;
+    mw.finish()?;
     fw.finish()?;
     sw.finish()?;
 
-    // One IVF list: a document is small enough to scan whole.
-    let texts: Vec<String> = passages.iter().map(|(_, t)| format!("{title}\n{t}")).collect();
+    // One IVF list: user packs are small enough to scan whole.
     let mut done = 0;
     let vecs = enc.encode_docs(&texts, &mut |k| {
         done += k;
-        progress(done, n);
+        progress(done, total);
     })?;
     let dims = enc.dims;
-    let mut codes = Vec::with_capacity(n * dims / 8);
+    let mut codes = Vec::with_capacity(total * dims / 8);
     let mut centroid = vec![0f32; dims];
     for v in &vecs {
         codes.extend(dense::pack_bits(v));
@@ -182,20 +272,20 @@ fn write(out: &Path, pack_id: &str, title: &str, passages: &[(usize, String)], e
     }
     let norm = centroid.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
     centroid.iter_mut().for_each(|c| *c /= norm);
-    dense::write(&out.join("dense"), dims as u32, &centroid, &codes, &vec![0; n], None)?;
+    dense::write(&out.join("dense"), dims as u32, &centroid, &codes, &vec![0; total], None)?;
 
     let (files, size) = import::file_entries(out)?;
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
         pack_id: pack_id.into(),
         pack_type: PackType::Knowledge,
-        title: title.into(),
+        title: pack_title.into(),
         snapshot_date: date.clone(),
         build_date: date,
         replaces: vec![],
         license: "user document".into(),
         attribution: "Added by you".into(),
-        counts: Some(Counts { articles: 1, passages: n as u64 }),
+        counts: Some(Counts { articles: articles.len() as u64, passages: total as u64 }),
         embedder: Some(Embedder { doc: "MongoDB/mdbr-leaf-mt".into(), query: "MongoDB/mdbr-leaf-mt".into(), dims: dims as u32, encoding: "binary-sign-mrl".into() }),
         tantivy_version: Some(TANTIVY_VERSION.into()),
         model: None,

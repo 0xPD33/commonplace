@@ -198,8 +198,8 @@ class MainActivity : ComponentActivity() {
                                 moreFirst = e.arguments!!.getBoolean("more"),
                                 onBack = back,
                                 onNotice = { id -> nav.navigate("notice/${Uri.encode(id)}") },
-                                onAskDocument = { id, title ->
-                                    ask.searchOnly(id, title)
+                                onAskDocuments = { ids, title ->
+                                    ask.searchOnly(ids, title)
                                     back()
                                 },
                             )

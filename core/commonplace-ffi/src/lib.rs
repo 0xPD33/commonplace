@@ -127,6 +127,12 @@ pub struct SkippedPack {
 }
 
 #[derive(uniffi::Record)]
+pub struct FolderDoc {
+    pub title: String,
+    pub pages: Vec<String>,
+}
+
+#[derive(uniffi::Record)]
 pub struct LibraryInfo {
     pub packs: Vec<PackInfo>,
     pub models: Vec<ModelPackInfo>,
@@ -970,6 +976,16 @@ impl CommonplaceEngine {
     /// UI can show for an empty document, one over 5,000 passages, or one that is already added.
     pub fn add_document(&self, title: String, pages: Vec<String>, listener: Arc<dyn ImportListener>) -> R<String> {
         Ok(self.engine.add_document(&title, &pages, &mut |done, total| listener.on_progress(done as u64, total as u64))?)
+    }
+
+    /// Index or replace a linked folder of documents as one pack (`folder-<hash>`).
+    /// `on_progress(done, total)` counts embedded passages across all files in the folder.
+    pub fn sync_folder(&self, pack_id: String, title: String, docs: Vec<FolderDoc>, listener: Arc<dyn ImportListener>) -> R<()> {
+        let docs: Vec<commonplace_core::userdoc::FolderDocument> = docs
+            .into_iter()
+            .map(|d| commonplace_core::userdoc::FolderDocument { title: d.title, pages: d.pages })
+            .collect();
+        Ok(self.engine.sync_folder(&pack_id, &title, &docs, &mut |done, total| listener.on_progress(done as u64, total as u64))?)
     }
 
     pub fn remove_pack(&self, pack_id: String) -> R<()> {

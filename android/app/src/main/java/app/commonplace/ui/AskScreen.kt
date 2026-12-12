@@ -50,8 +50,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
@@ -112,11 +113,8 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -190,7 +188,7 @@ fun AskScreen(
         if (granted || vm.listening) vm.toggleVoice() else micPermission.launch(Manifest.permission.RECORD_AUDIO)
     }
     // A removed or switched-off document cannot be searched: drop the scope instead of answering from nothing.
-    val scopeGone = vm.scope?.let { s -> library?.packs?.none { it.packId == s.packId && it.enabled } == true } == true
+    val scopeGone = vm.scope?.let { s -> library?.packs?.none { it.packId in s.packIds && it.enabled } == true } == true
     LaunchedEffect(scopeGone) { if (scopeGone) vm.clearScope() }
     // The mic and the voice reading an answer must not outlive the screen, in the background or behind a source page.
     DisposableEffect(Unit) { onDispose { vm.stopVoice(); vm.stopSpeaking() } }
@@ -205,9 +203,12 @@ fun AskScreen(
     LaunchedEffect(vm.draftWaiting, barShown) {
         if (vm.draftWaiting && barShown) {
             delay(120)
-            runCatching { inputFocus.requestFocus() }
+            try { inputFocus.requestFocus() } catch (_: Exception) {}
             vm.draftWaiting = false
         }
+    }
+    LaunchedEffect(vm.inputState) {
+        snapshotFlow { vm.inputState.text.toString() }.collect(vm::saveInput)
     }
     val morePacks = remember(catalog, library) {
         library?.let(::installedIds)?.let { have -> availablePacks(catalog, have).isNotEmpty() || availableBundles(catalog, have).isNotEmpty() } == true
@@ -254,8 +255,7 @@ fun AskScreen(
         bottomBar = {
             if (barShown) {
                 AskBar(
-                    value = vm.input,
-                    onValue = { vm.input = it },
+                    state = vm.inputState,
                     busy = vm.busy,
                     onSend = {
                         keyboard?.hide()
@@ -644,8 +644,7 @@ private fun Conversation(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AskBar(
-    value: String,
-    onValue: (String) -> Unit,
+    state: TextFieldState,
     busy: Boolean,
     onSend: () -> Unit,
     onStop: () -> Unit,
@@ -688,6 +687,7 @@ private fun AskBar(
                 modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp).testTag("scope_chip"),
             )
         }
+        val value = state.text.toString()
         val tooLong = value.trim().length > MAX_QUESTION_CHARS
         if (tooLong) {
             Text(
@@ -701,33 +701,32 @@ private fun AskBar(
             Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // A draft set from outside (a chip, the voice transcript) puts the cursor after it.
-            var field by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
-            if (field.text != value) field = TextFieldValue(value, TextRange(value.length))
             // The Material field cannot go below 56 dp, so the same decoration goes on a plain field with less padding.
             val inputStyle = MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp)
             val interaction = remember { MutableInteractionSource() }
+            val lineLimits = TextFieldLineLimits.MultiLine(maxHeightInLines = 4)
+            val fieldColors = TextFieldDefaults.colors(
+                focusedIndicatorColor = Color.Transparent,
+                unfocusedIndicatorColor = Color.Transparent,
+                disabledIndicatorColor = Color.Transparent,
+                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            )
             BasicTextField(
-                value = field,
-                onValueChange = {
-                    field = it
-                    onValue(it.text)
-                },
+                state = state,
                 readOnly = listening, // the transcript rewrites the field until the user taps stop
                 modifier = Modifier.weight(1f).heightIn(min = 48.dp).focusRequester(focus).testTag("ask_input"),
                 textStyle = inputStyle.copy(color = MaterialTheme.colorScheme.onSurface),
                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                maxLines = 4,
+                lineLimits = lineLimits,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { onSend() }),
+                onKeyboardAction = { onSend() },
                 interactionSource = interaction,
-            ) { inner ->
-                TextFieldDefaults.DecorationBox(
-                    value = field.text,
-                    innerTextField = inner,
+                decorator = TextFieldDefaults.decorator(
+                    state = state,
                     enabled = true,
-                    singleLine = false,
-                    visualTransformation = VisualTransformation.None,
+                    lineLimits = lineLimits,
+                    outputTransformation = null,
                     interactionSource = interaction,
                     placeholder = {
                         Text(
@@ -761,17 +760,19 @@ private fun AskBar(
                             }
                         }
                     } else null,
-                    shape = RoundedCornerShape(24.dp),
-                    colors = TextFieldDefaults.colors(
-                        focusedIndicatorColor = Color.Transparent,
-                        unfocusedIndicatorColor = Color.Transparent,
-                        disabledIndicatorColor = Color.Transparent,
-                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    ),
+                    colors = fieldColors,
                     contentPadding = TextFieldDefaults.contentPaddingWithoutLabel(top = 12.dp, bottom = 12.dp),
-                )
-            }
+                    container = {
+                        TextFieldDefaults.Container(
+                            enabled = true,
+                            isError = false,
+                            interactionSource = interaction,
+                            colors = fieldColors,
+                            shape = RoundedCornerShape(24.dp),
+                        )
+                    },
+                ),
+            )
             Spacer(Modifier.width(8.dp))
             // 48 dp: the one-line field, a 24 sp line plus 12 dp above and below.
             AnimatedContent(

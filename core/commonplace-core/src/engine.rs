@@ -455,6 +455,23 @@ impl Engine {
         Ok(id)
     }
 
+    /// Index or replace a linked folder of documents as one knowledge pack (`folder-<hash>`) and reload the library.
+    pub fn sync_folder(
+        &self,
+        pack_id: &str,
+        title: &str,
+        docs: &[crate::userdoc::FolderDocument],
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<()> {
+        let enc = self.enc.as_ref().ok_or_else(|| anyhow!("the search model is not installed"))?;
+        let old = crate::userdoc::build_folder(&self.cfg.library_dir, pack_id, title, docs, enc, progress)?;
+        self.reload_library()?;
+        if let Some(dir) = old {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(())
+    }
+
     pub fn set_llm(&self, role: ModelRole, llm: Option<Arc<dyn LlmBackend>>) {
         *self.llm.write().unwrap() = llm.map(|l| (role, l));
     }

@@ -2,11 +2,12 @@
 //! extractive reader for the featured snippet.
 
 use anyhow::{Context, Result, anyhow, ensure};
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::value::TensorRef;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, OnceLock};
 use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams, TruncationStrategy};
 
 /// mxbai query prompt; leaf-mt is distilled from mxbai and uses the same one.
@@ -18,31 +19,36 @@ const RERANK_MAX_TOKENS: usize = 256;
 /// Truncation length when `sentence_head` is off (Gemma NPU, MiniCPM): 1.79x faster rerank with -0.004 R@8.
 const RERANK_SHORT_MAX_TOKENS: usize = 160;
 
-static ORT_INIT: Once = Once::new();
+static ORT_ENV: OnceLock<Environment> = OnceLock::new();
+static ORT_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+fn ort_env(dylib: Option<&Path>) -> Result<&'static Environment> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    let _guard = ORT_INIT_LOCK.lock().unwrap();
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    let path = dylib
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("libonnxruntime.so"));
+    let env = ort::init_from(&path)
+        .map_err(|e| anyhow!("load {}: {e}", path.display()))?
+        .with_name("commonplace")
+        .build()
+        .map_err(|e| anyhow!("init onnxruntime: {e}"))?;
+    Ok(ORT_ENV.get_or_init(|| env))
+}
 
 /// Load ONNX Runtime once. `dylib` overrides the default library name/path.
 pub fn init_ort(dylib: Option<&Path>) -> Result<()> {
-    let mut err = None;
-    ORT_INIT.call_once(|| {
-        let path = dylib
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("libonnxruntime.so"));
-        match ort::init_from(&path) {
-            Ok(b) => {
-                b.with_name("commonplace").commit();
-            }
-            Err(e) => err = Some(anyhow!("load {}: {e}", path.display())),
-        }
-    });
-    match err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
+    ort_env(dylib).map(|_| ())
 }
 
 fn session(model: &Path, threads: usize) -> Result<Session> {
-    Session::builder()
+    Session::builder(ort_env(None)?)
         .map_err(|e| anyhow!("{e}"))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| anyhow!("{e}"))?

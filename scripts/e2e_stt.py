@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["moonshine-voice==0.1.5", "numpy"]
+# dependencies = ["moonshine-voice==0.1.6", "numpy"]
 # ///
 """Desktop end-to-end check of the voice-input model (Moonshine Medium Streaming EN).
 

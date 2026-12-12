@@ -13,17 +13,16 @@ Commonplace  Apache-2.0  (the LICENSE file of the source repository)
 llama.cpp  MIT
     Copyright (c) 2023-2026 The ggml authors  (https://github.com/ggml-org/llama.cpp)
     Includes JSON for Modern C++ by Niels Lohmann (MIT, third_party/llama.cpp/licenses/LICENSE-jsonhpp).
-ONNX Runtime 1.30.0  MIT
+ONNX Runtime 1.32.0  MIT
     Copyright (c) Microsoft Corporation  (https://github.com/microsoft/onnxruntime)
 The Rust code links C code from some crates: Zstandard (BSD-3-Clause) and SQLite (public domain).
 LiteRT-LM publishes the notices of its own dependencies in THIRD_PARTY_NOTICE.txt inside its Android library
-(https://github.com/google-ai-edge/LiteRT-LM).
-LiteRT Google Tensor dispatch library (libLiteRtDispatch_GoogleTensor.so)  Apache-2.0
-    Copyright Google LLC (https://github.com/google-ai-edge/LiteRT). Built for this app from commit
-    ca21dc99de51c76bdcc572afeea1dd937d3c9e5c without the Google-internal hooks target (docs/MODELS.md).
+(https://github.com/google-ai-edge/LiteRT-LM). The arm64 liblitertlm_jni.so override is built from LiteRT-LM
+with the NPU speculative-decoding patch (issue #4831, Apache-2.0, docs/MODELS.md). The Google Tensor NPU
+dispatch library comes from com.google.ai.edge.litert:litert-npu-runtime-google-tensor (Apache-2.0, listed under Android libraries).
 Phonon runtime (libptts_ffi.so, arm64 only)  MIT OR Apache-2.0  (used under MIT)
     Gradium (https://github.com/gradium-ai/xn-ptts), the crates ptts and ptts-ffi, built for this app from commit
-    31e4e9f (docs/MODELS.md). Its Rust dependencies are in section 6.
+    8ca8cb0 (docs/MODELS.md). Its Rust dependencies are in section 6.
 
 3. MODELS IN THE APP
 --------------------
@@ -37,9 +36,12 @@ Learned fusion scorer (fusion_model.json in the Commonplace core)  Apache-2.0
     Part of Commonplace. Trained on rank and score features of search results for questions from NQ-open
     (CC BY-SA 3.0, https://huggingface.co/datasets/google-research-datasets/nq_open) and databricks-dolly-15k
     (CC BY-SA 3.0, https://huggingface.co/datasets/databricks/databricks-dolly-15k); it holds no question text.
-deberta-v3-xsmall-squad2  Apache-2.0
-    Answer reader by nlpconnect, ONNX export by tomasmcm
-    (https://huggingface.co/nlpconnect/deberta-v3-xsmall-squad2)
+Gemma 4 E2B soft-prompt patch (gemma4_soft64_v2.patch in the app assets)  Apache-2.0
+    Part of Commonplace. 64 soft-prompt embedding rows trained for google/gemma-4-E2B-it (Apache-2.0)
+    and applied in place to the Tensor G5 LiteRT-LM bundle on the phone.
+Extractive span head (span_head_int8.onnx in the app assets)  Apache-2.0
+    Part of Commonplace. 2-layer span head trained on frozen ettin-reranker-17m-commonplace token states
+    using SQuAD 2.0 (CC BY-SA 4.0, https://huggingface.co/datasets/rajpurkar/squad_v2).
 Moonshine Medium Streaming (English)  MIT
     Voice input model by Moonshine AI. It is not in the app file: you install it as the optional voice-en pack.
     (https://github.com/moonshine-ai/moonshine)
@@ -55,13 +57,13 @@ Literata  OFL-1.1
 
 5. ANDROID LIBRARIES
 --------------------
-ai.moonshine:moonshine-voice 0.1.5  MIT
+ai.moonshine:moonshine-voice 0.1.6  MIT
     Moonshine AI (https://github.com/moonshine-ai/moonshine)
 androidx.activity:activity-compose 1.13.0  Apache-2.0
     The Android Open Source Project
-androidx.appcompat:appcompat 1.6.1  Apache-2.0
+androidx.appcompat:appcompat 1.8.0  Apache-2.0
     The Android Open Source Project
-androidx.compose:compose-bom 2026.09.00  Apache-2.0
+androidx.compose:compose-bom 2026.12.00  Apache-2.0
     The Android Open Source Project
 androidx.compose.material:material-icons-extended 1.7.8  Apache-2.0
     The Android Open Source Project
@@ -73,24 +75,26 @@ androidx.compose.ui:ui-tooling version from the Compose BOM  Apache-2.0
     The Android Open Source Project
 androidx.compose.ui:ui-tooling-preview version from the Compose BOM  Apache-2.0
     The Android Open Source Project
-androidx.lifecycle:lifecycle-process 2.11.0  Apache-2.0
+androidx.lifecycle:lifecycle-process 2.11.1  Apache-2.0
     The Android Open Source Project
-androidx.lifecycle:lifecycle-runtime-compose 2.11.0  Apache-2.0
+androidx.lifecycle:lifecycle-runtime-compose 2.11.1  Apache-2.0
     The Android Open Source Project
-androidx.lifecycle:lifecycle-viewmodel-compose 2.11.0  Apache-2.0
+androidx.lifecycle:lifecycle-viewmodel-compose 2.11.1  Apache-2.0
     The Android Open Source Project
 androidx.navigation:navigation-compose 2.10.2  Apache-2.0
     The Android Open Source Project
-com.google.ai.edge.litertlm:litertlm-android 0.18.1  Apache-2.0
+com.google.ai.edge.litert:litert-npu-runtime-google-tensor 2.4.2  Apache-2.0
+    Google LLC (https://github.com/google-ai-edge/LiteRT)
+com.google.ai.edge.litertlm:litertlm-android 0.20.1  Apache-2.0
     Google LLC (https://github.com/google-ai-edge/LiteRT-LM)
-com.microsoft.onnxruntime:onnxruntime-android 1.30.0  MIT
+com.microsoft.onnxruntime:onnxruntime-android 1.32.0  MIT
     Microsoft Corporation (https://github.com/microsoft/onnxruntime)
 net.java.dev.jna:jna 5.19.1  Apache-2.0
     JNA contributors (https://github.com/java-native-access/jna); also offered under LGPL-2.1-or-later
 Their own dependencies (AndroidX, the Kotlin standard library, Kotlin coroutines) are Apache-2.0.
 The Moonshine library bundles its own ONNX Runtime 1.23.2 (MIT, Microsoft Corporation).
 
-6. RUST CRATES (476)
+6. RUST CRATES (500)
 ------------------
 Linked into libcommonplace_ffi.so and, on arm64, into the Phonon runtime libptts_ffi.so.
 ahash 0.8.12  MIT OR Apache-2.0  (used under MIT)
@@ -443,6 +447,9 @@ errno 0.3.14  MIT OR Apache-2.0  (used under MIT)
 esaxx-rs 0.1.10  Apache-2.0
     https://github.com/Narsil/esaxx-rs
     Authors: Nicolas Patry <patry.nicolas@protonmail.com>
+extended 0.1.0  MIT
+    https://github.com/depp/extended-rs
+    Copyright 2022 Dietrich Epp
 fallible-iterator 0.3.0  MIT/Apache-2.0  (used under MIT)
     https://github.com/sfackler/rust-fallible-iterator
     Copyright (c) 2015 The rust-openssl-verify Developers
@@ -839,6 +846,9 @@ num-conv 0.2.1  MIT OR Apache-2.0  (used under MIT)
 num-conv 0.2.2  MIT OR Apache-2.0  (used under MIT)
     https://github.com/jhpratt/num-conv
     Copyright (c) Jacob Pratt
+num-integer 0.1.46  MIT OR Apache-2.0  (used under MIT)
+    https://github.com/rust-num/num-integer
+    Copyright (c) 2014 The Rust Project Developers
 num-integer 0.1.47  MIT OR Apache-2.0  (used under MIT)
     https://github.com/rust-num/num-integer
     Copyright (c) 2014 The Rust Project Developers
@@ -860,11 +870,11 @@ option-ext 0.2.0  MPL-2.0
 ordered-float 5.5.0  MIT
     https://github.com/reem/rust-ordered-float
     Copyright (c) 2015 Jonathan Reem
-ort 2.0.0-rc.13  MIT OR Apache-2.0  (used under MIT)
+ort 2.0.0-rc.15  MIT OR Apache-2.0  (used under MIT)
     https://github.com/pykeio/ort
     Copyright (c) 2023-2026 pyke.io
     Copyright (c) 2020 Nicolas Bigaouette
-ort-sys 2.0.0-rc.13  MIT OR Apache-2.0  (used under MIT)
+ort-sys 2.0.0-rc.15  MIT OR Apache-2.0  (used under MIT)
     https://github.com/pykeio/ort
     Copyright (c) 2023-2026 pyke.io
     Copyright (c) 2020 Nicolas Bigaouette
@@ -913,6 +923,9 @@ ppv-lite86 0.2.21  MIT OR Apache-2.0  (used under MIT)
 prettyplease 0.3.0  MIT OR Apache-2.0  (used under MIT)
     https://github.com/dtolnay/prettyplease
     Authors: David Tolnay <dtolnay@gmail.com>
+primal-check 0.3.4  MIT OR Apache-2.0  (used under MIT)
+    https://github.com/huonw/primal
+    Copyright (c) 2014 Huon Wilson
 proc-macro2 1.0.106  MIT OR Apache-2.0  (used under MIT)
     https://github.com/dtolnay/proc-macro2
     Authors: David Tolnay <dtolnay@gmail.com>, Alex Crichton <alex@alexcrichton.com>
@@ -985,6 +998,9 @@ rayon-cond 0.4.0  Apache-2.0/MIT  (used under MIT)
 rayon-core 1.13.0  MIT OR Apache-2.0  (used under MIT)
     https://github.com/rayon-rs/rayon
     Copyright (c) 2010 The Rust Project Developers
+realfft 3.5.0  MIT
+    https://github.com/HEnquist/realfft
+    Authors: HEnquist <henrik.enquist@gmail.com>
 reborrow 0.5.5  MIT
     https://github.com/sarah-ek/reborrow/
     Copyright (c) 2022 sarah
@@ -1018,6 +1034,9 @@ reqwest-middleware 0.5.2  MIT OR Apache-2.0  (used under MIT)
 ring 0.17.14  Apache-2.0 AND ISC
     https://github.com/briansmith/ring
     Copyright 2015-2025 Brian Smith.
+rubato 0.15.0  MIT
+    https://github.com/HEnquist/rubato
+    Copyright (c) 2020 Henrik Enquist
 rusqlite 0.40.2  MIT
     https://github.com/rusqlite/rusqlite
     Copyright (c) 2014 The rusqlite developers
@@ -1030,6 +1049,9 @@ rustc-hash 2.1.2  Apache-2.0 OR MIT  (used under MIT)
 rustc-hash 2.1.3  Apache-2.0 OR MIT  (used under MIT)
     https://github.com/rust-lang/rustc-hash
     Authors: The Rust Project Developers
+rustfft 6.4.1  MIT OR Apache-2.0  (used under MIT)
+    https://github.com/ejmahler/RustFFT
+    Copyright (c) 2015 The RustFFT Developers
 rustix 1.1.5  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT  (used under MIT)
     https://github.com/bytecodealliance/rustix
     Authors: Dan Gohman <dev@sunfishcode.online>, Jakub Konka <kubkon@jakubkonka.com>
@@ -1171,6 +1193,9 @@ static_assertions 1.1.0  MIT OR Apache-2.0  (used under MIT)
 statrs 0.18.0  MIT
     https://github.com/statrs-dev/statrs
     Copyright (c) 2016 Michael Ma
+strength_reduce 0.2.4  MIT OR Apache-2.0  (used under MIT)
+    http://github.com/ejmahler/strength_reduce
+    Copyright (c) 2015 The RustFFT Developers
 strsim 0.11.1  MIT
     https://github.com/rapidfuzz/strsim-rs
     Copyright (c) 2015 Danny Guo
@@ -1183,6 +1208,54 @@ subtle 2.6.1  BSD-3-Clause
 symlink 0.1.0  MIT/Apache-2.0  (used under MIT)
     https://gitlab.com/chris-morgan/symlink
     Copyright (c) 2014 Chris Morgan and the Teepee project developers
+symphonia 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-bundle-flac 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-bundle-mp3 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-codec-aac 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>, Kostya Shishkov <kostya.shiskov@gmail.com>
+symphonia-codec-adpcm 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>, Johannes Hackel <geckoxx90@gmail.com>
+symphonia-codec-alac 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-codec-pcm 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-codec-vorbis 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-core 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-format-caf 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Ian Hobson <ian.r.hobson@gmail.com>, Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-format-isomp4 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-format-mkv 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Dariusz Niedoba <dariusz.niedoba@gmail.com>
+symphonia-format-ogg 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-format-riff 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>, dedobbin <dedobbindedobbin@gmail.com>
+symphonia-metadata 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>
+symphonia-utils-xiph 0.5.5  MPL-2.0
+    https://github.com/pdeljanov/Symphonia
+    Authors: Philip Deljanov <philip.deljanov@gmail.com>
 syn 2.0.117  MIT OR Apache-2.0  (used under MIT)
     https://github.com/dtolnay/syn
     Authors: David Tolnay <dtolnay@gmail.com>
@@ -1342,6 +1415,9 @@ tracing-serde 0.2.0  MIT
 tracing-subscriber 0.3.23  MIT
     https://github.com/tokio-rs/tracing
     Copyright (c) 2019 Tokio Contributors
+transpose 0.2.3  MIT OR Apache-2.0  (used under MIT)
+    https://github.com/ejmahler/transpose
+    Copyright (c) 2022 The transpose Developers
 try-lock 0.2.5  MIT
     https://github.com/seanmonstar/try-lock
     Copyright (c) 2018-2023 Sean McArthur
@@ -1459,7 +1535,7 @@ xet-data 1.6.0  Apache-2.0
     https://github.com/huggingface/xet-core
 xet-runtime 1.6.0  Apache-2.0
     https://github.com/huggingface/xet-core
-xn 0.2.13  MIT/Apache-2.0  (used under MIT)
+xn 0.2.15  MIT/Apache-2.0  (used under MIT)
     https://github.com/LaurentMazare/xn
 xn-gemm 0.20.2  MIT
     https://github.com/gradium-ai/gemm/

@@ -27,7 +27,7 @@
       };
 
       android = pkgs.androidenv.composeAndroidPackages {
-        platformVersions = [ "36" "37.0" ];
+        platformVersions = [ "36" "37.1" ];
         buildToolsVersions = [ "37.0.0" ];
         includeNDK = true;
         ndkVersions = [ "29.0.14206865" ];

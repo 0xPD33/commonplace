@@ -19,7 +19,7 @@ memmap2 = "0.9"
 zstd = "0.14"
 rusqlite = { version = "0.40", features = ["bundled"] }
 tantivy = "=0.26.2"
-ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-22"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-22"] }
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 safetensors = "0.6"
 half = "2"

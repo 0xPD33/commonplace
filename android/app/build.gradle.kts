@@ -5,7 +5,11 @@ plugins {
 
 android {
     namespace = "app.commonplace"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
     buildToolsVersion = "37.0.0"
     ndkVersion = "29.0.14206865"
 
@@ -25,7 +29,9 @@ android {
             (project.findProperty("appIdSuffix") as String?)?.let { applicationIdSuffix = it }
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
     compileOptions {
@@ -81,9 +87,9 @@ androidComponents {
 }
 
 // Moonshine's AAR bundles its own ONNX Runtime 1.23.2 (minimal build) under the file name of our full
-// 1.30.0, and its libraries need the symbol version VERS_1.23.2, which 1.30.0 does not define. Give
+// 1.32.0, and its libraries need the symbol version VERS_1.23.2, which 1.32.0 does not define. Give
 // Moonshine's copy a private name so both load side by side. Needs patchelf (in the Nix dev shell).
-val moonshineAar = configurations.detachedConfiguration(dependencies.create("ai.moonshine:moonshine-voice:0.1.5@aar"))
+val moonshineAar = configurations.detachedConfiguration(dependencies.create("ai.moonshine:moonshine-voice:0.1.6@aar"))
     .apply { isTransitive = false }
 val moonshineDir = layout.buildDirectory.dir("moonshine/aar")
 val unpackMoonshine = tasks.register<Sync>("unpackMoonshineAar") {
@@ -115,26 +121,26 @@ val slimMoonshine = tasks.register<Zip>("repackMoonshineAar") {
 }
 
 dependencies {
-    implementation(platform("androidx.compose:compose-bom:2026.09.00"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended:1.7.8")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.activity:activity-compose:1.13.0")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
-    implementation("androidx.lifecycle:lifecycle-process:2.11.0")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
+    implementation("androidx.lifecycle:lifecycle-process:2.11.1")
     implementation("androidx.navigation:navigation-compose:2.10.2")
     implementation("net.java.dev.jna:jna:5.19.1@aar")
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.30.0")
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.0") {
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1") {
         // Commonplace imports models offline and ships no Play Services or Play AI Pack delivery.
         exclude(group = "com.google.android.play")
         exclude(group = "com.google.android.gms")
     }
-    implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.4.1")
+    implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.4.2")
     // Voice input. Models load from files, so the downloader stack (OkHttp, WorkManager) is never used.
     implementation(files(slimMoonshine))
-    implementation("androidx.appcompat:appcompat:1.6.1")
+    implementation("androidx.appcompat:appcompat:1.8.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

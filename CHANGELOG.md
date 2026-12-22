@@ -1,6 +1,34 @@
 # Changelog
 
-Each release is on [GitHub Releases](https://github.com/0xPD33/commonplace/releases) with its signed APK and SHA-256. All releases use the same signing certificate, so each one installs over the one before and keeps the installed packs. The packs are in the Hugging Face dataset [0xPD33/commonplace-packs](https://huggingface.co/datasets/0xPD33/commonplace-packs), folder `packs-2026-09`. After 0.1.1 the folder got two new files: `minicpm5-2b.tar` and `commonplace-starter-small.tar`. Since 0.4.0 the Reference shelf (`commonplace-breadth.tar`) is in the folder `packs-2026-11`, and since 0.4.1 the MiniCPM speed pack (`minicpm5-2b-dspark.tar`) too; the old file stays in `packs-2026-09` for older app versions.
+Each release is on [GitHub Releases](https://github.com/0xPD33/commonplace/releases) with its signed APK and SHA-256. All releases use the same signing certificate, so each one installs over the one before and keeps the installed packs. The packs are in the Hugging Face dataset [0xPD33/commonplace-packs](https://huggingface.co/datasets/0xPD33/commonplace-packs), folder `packs-2026-09`. After 0.1.1 the folder got two new files: `minicpm5-2b.tar` and `commonplace-starter-small.tar`. Since 0.4.0 the Reference shelf (`commonplace-breadth.tar`) is in the folder `packs-2026-11`, and since 0.4.1 the MiniCPM speed pack (`minicpm5-2b-dspark.tar`) too. Since 0.5.0 the Tensor G5 Gemma pack (`gemma4-e2b-npu.tar`) is in `packs-2026-12`; the old files stay in their folders for older app versions.
+
+## [0.5.0] - 2026-12-22
+
+### Added
+
+- **EPUB, HTML, multi-file, and linked folder import in My documents.** Import `.epub` and `.html` files next to PDF, text, and Markdown, pick several files at once, or link a folder such as an Obsidian vault for on-device sync. You can ask questions scoped to one folder or to all personal documents.
+- **On-device soft-prompt patch for Gemma 4 E2B (Tensor G5).** The app applies a 453 KB binary patch (`gemma4_soft64_v2.patch`) once in place to Google's November 5 Tensor G5 bundle (`packs-2026-12/gemma4-e2b-npu.tar`, 3.21 GB). The patch keeps 98% of prompts inside the 640-token KV cache bucket. Library lists the updated Gemma pack under Updates; older Gemma packs keep working with the stock prompt until you update.
+- **Trained pack calibration and abstention head.** A pack-by-intent calibration model and cross-pack title diversity stop optional packs from crowding out Wikipedia. A 16-weight entity-coverage head drops mismatched passages before the model writes, which cuts invented answers on out-of-corpus questions.
+
+### Changed
+
+- **About 2× faster answers on Pixel 10 (Tensor G5 NPU).** The app ships LiteRT-LM 0.20.1, Tensor NPU runtime 2.4.2, a slim 12 MB arm64 `#4831` JNI override (cached DMA-BUF outputs and early-exit greedy verification), and the `soft64 v2` prompt patch. On a Pixel 10, on 9 demanding prompts (`perf.jsonl`), Gemma 4 E2B rose from 22.7 to 39.7 tokens per second, median first word dropped to 1.0 s, median total time fell from 9.8 s to 4.2 s, and peak RSS dropped by 337 MB.
+- **44% smaller release APK (96.5 MB).** Replaced the 90.5 MB DeBERTa extractive reader with a 1.39 MB top-3 Ettin span head (`span_head_int8.onnx`) with zero retrieval drift, and enabled R8 code and resource shrinking on release builds.
+- **Faster search and CPU answers.** Pack opening runs in parallel, entity lookups cache, search overlaps with routing, reranker input caps at 160 tokens when the sentence head is off, Ling scores its output head on a 1-bit sketched shortlist (4,096 rows), and llama.cpp trims the live KV cache in place when the system prompt matches.
+- **Updated runtimes and UI.** Upgraded AGP (9.5.3), Kotlin (2.5.0), Compose BOM (2026.12.00), ONNX Runtime (1.32.0), `ort` (2.0.0-rc.15), Moonshine (0.1.6), and Phonon (0.8.5). Removed ONNX Runtime's unused `TelemetryInitializer` provider and Moonshine's unused download permission and activity from the manifest.
+
+### Fixed
+
+- **Stray `<think>` stop.** Stops an answer if a model emits `<think>` while thinking mode is off.
+- **Ling's squeaky door hinge answer (`seed-how-02`).** Now gives lubrication steps instead of door-fitting steps (desktop score 1.5 → 7.0).
+
+### Known issues
+
+- Ling's answer to "Which country won the Eurovision Song Contest 2025, and with which song?" still names the singer instead of the country and gives the wrong song.
+- A citation can point to the wrong article, so a higher citation count does not prove that each citation is right.
+- MiniCPM5 2B with the speed pack stays close to Android's 3 GiB limit for a hidden app (tested only on a Pixel 10, where it stayed alive at 2.44 GB PSS).
+
+Quality: on a Pixel 10, on 62 questions with all 19 packs (`x-inapp-gemma-nov5-soft64-v2`), Gemma 4 E2B passed canary 12 of 12, abstention 25 of 30 (up from 21 of 30 on the October 23 bundle, 0 invented on false premises), and unverified sentences 1.2%, with blind pairwise on `recent` 3 better, 10 tied, 7 worse against October 23 (p = 0.344); Diagnostics canary passed 12 of 12 on the minified release build. On the desktop (142 questions), Ling (`x-050-ling` vs `v4-rc-ling`) scored 0 errors, canary 12 of 12, expected answers 48 of 53 vs 47, abstention 26 of 30 vs 25, and locked-test pairwise 14 better, 35 tied, 11 worse (p = 0.690, diff +0.16); `report.py --gate` flagged pooled unverified sentences at 11.8% vs 10.0% (on the 60 locked test queries raw unverified count fell 23 of 210 vs 26 of 236, both 11.0%). MiniCPM (`x-050-minicpm` vs `x-ds-off`) scored 0 errors, canary 12 of 12, unverified 3.4% vs 4.1%, abstention 26 of 30 vs 23 (15 of 15 out-of-corpus, 0 invented), and locked-test pairwise 18 better, 17 tied, 25 worse (p = 0.360, diff −0.28); `report.py --gate` flagged expected answers at 45 of 53 vs 47 (`+seed-how-09`, regex misses on `rec-13` and `seed-exp-13`, one real miss on `rec-04`). Full numbers are in [BENCHMARKS](docs/BENCHMARKS.md).
 
 ## [0.4.1] - 2026-11-13
 

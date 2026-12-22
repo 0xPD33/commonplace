@@ -17,8 +17,8 @@ android {
         applicationId = "app.commonplace"
         minSdk = 31
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.4.1"
+        versionCode = 13
+        versionName = "0.5.0"
         // scripts/build-android.sh passes -Pabis=… to match the Rust libraries it built.
         ndk { abiFilters += (project.findProperty("abis") as String? ?: "arm64-v8a,x86_64").split(",") }
     }

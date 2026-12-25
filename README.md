@@ -55,7 +55,7 @@ flowchart TB
   end
   subgraph phone["Every day, on your phone, offline"]
     direction LR
-    Q["You ask<br/>a question"] --> F["The app finds the<br/>best passages in 1 s"]
+    Q["You ask<br/>a question"] --> F["The app finds the<br/>best passages in ~0.5 s"]
     F --> W["A small AI model<br/>writes the answer"]
     W --> A["You get the answer<br/>with its sources"]
   end
@@ -180,70 +180,84 @@ Known limits:
 flowchart TB
   subgraph Desktop["Desktop build: pipeline/ and packbuild"]
     direction LR
-    SRC["Dumps, ZIMs,<br/>datasets, GGUF"] --> CHUNK["Chunk into<br/>passages"] --> EMB["mxbai embeddings<br/>on the GPU"] --> PB["packbuild: one .tar<br/>per pack, bundles"]
+    SRC["Dumps, ZIMs,<br/>datasets, GGUF, .litertlm"] --> CHUNK["Chunk into<br/>passages"] --> EMB["mxbai embeddings<br/>on the GPU"] --> PB["packbuild: one .tar<br/>per pack, bundles"]
   end
-  PB --> HF["Hugging Face dataset, folders packs-2026-09, packs-2026-11 and packs-2026-12"]
+  PB --> HF["Hugging Face dataset: packs-2026-09, packs-2026-11, packs-2026-12"]
   HF --> BR
   subgraph Phone["Phone: no INTERNET permission"]
     direction TB
     BR["Browser download"] --> SAF["Import from Downloads,<br/>SHA-256 checks"]
     SAF --> LIB
+    DOCS["Local files (PDF, EPUB, HTML, MD)<br/>and linked SAF folders"] --> LIB
     subgraph LIB["Library"]
       direction LR
       KP["Knowledge packs,<br/>each with a switch"]
       WD["wikidata-facts"]
-      MP["Model packs"]
+      MP["Model packs<br/>(LLM, drafter, voice, TTS)"]
       UD["My documents,<br/>indexed on the phone"]
     end
     LIB --> CORE
     subgraph App["App layers"]
       direction LR
       UI["Compose UI,<br/>Kotlin"] --> FFI["UniFFI"] --> CORE["commonplace-core,<br/>Rust"]
-      CORE --> ORT["ONNX Runtime<br/>encoders"]
-      CORE --> LLM["llama.cpp via<br/>commonplace-llm"]
-      CORE --> LRT["LiteRT-LM on the<br/>Tensor NPU (Gemma)"]
+      UI --> STT["Moonshine 0.1.6<br/>voice input (JNI)"]
+      UI --> TTS["Phonon 0.8.5 (JNA)<br/>or system TTS"]
+      CORE --> ORT["ONNX Runtime 1.32:<br/>leaf-mt, Ettin, span head"]
+      CORE --> LLM["llama.cpp:<br/>Ling sketch, MiniCPM + DSpark"]
+      CORE -.->|"LlmBackend callback"| LRT["LiteRT-LM 0.20.1 + #4831 JNI<br/>+ soft64 v2 on Tensor G5 NPU"]
     end
   end
 ```
 
 ### From a question to a cited answer
 
-The turn-kind, follow-up and intent heads are small classifiers on the embedding of the question.
+`leaf-mt` encodes the question once up front; the turn-kind, follow-up and intent heads classify that embedding, and dense search reuses it.
 
 ```mermaid
 flowchart TD
-  Q["Question"] --> TK{"Turn-kind head"}
+  Q["Question"] --> ENC["leaf-mt query encoder (once)"]
+  ENC --> TK{"Turn-kind head"}
   TK -->|"reformat or small talk"| GEN
-  TK -->|"question"| REW["Question rewrite, off by default"]
-  TK -->|"question"| ENT["Entity linking"]
-  TK -->|"question or tell me more"| FU["Follow-up head: keep the last topic?"]
-  FU -.-> ENT
+  TK -->|"question, expand, or check"| INT["Intent head: lookup, explain, compare, calc"]
+  TK -->|"question, expand, or check"| FU["Follow-up head + referent check"]
+  TK -->|"optional (off by default)"| REW["Question rewrite"]
   REW -.-> ENT
-  TK -->|"question"| INT["Intent head: lookup, explain, compare, calc"]
-  ENT --> BM25["BM25 per pack, tantivy"]
-  ENT --> ENC["leaf-mt query encoder"]
-  ENC --> IVF["Binary IVF, 512-bit codes"]
-  BM25 --> RRF["Learned fusion on Ling, else RRF"]
+  FU -.-> ENT
+
+  INT -->|"first turn: prefill prefix in parallel"| PREP["Backend prefix prefill (Gemma NPU)"]
+  INT --> ENT["Entity linking (SQLite + Ettin)"]
+  INT --> BM25["BM25 per pack (tantivy)"]
+  ENC --> IVF["Binary IVF (512-bit codes)"]
+  BM25 --> RRF["Learned fusion (Ling) or RRF"]
   IVF --> RRF
   ENT --> RRF
-  INT -.->|"compare: one search each"| RRF
-  RRF --> RR["Ettin cross-encoder rerank + pack calibration"]
-  RR --> ABS["16-weight abstention head"]
-  ABS --> CARD
-  subgraph CARD["Answer card, shown early"]
-    P["Best passage, highlighted sentence"]
+
+  RRF --> RR["Ettin-17m rerank (160t cap if no sentence head)<br/>+ pack calibration + title diversity"]
+  RR --> CARD
+  subgraph CARD["Answer card, emitted before synthesis"]
+    P["Best passage + highlighted sentence"]
     F["Wikidata facts"]
-    R["Featured snippet, 1.39 MB Ettin span head"]
+    U["Unit / percent line"]
   end
-  ABS --> EV["Evidence selection, 400 to 600 tokens by model"]
+  CARD -->|"bare calc or unit conversion"| ANS["Answer with citations"]
+
   RR --> HOP["Wikidata second hop"]
+  RR --> CMP{"Compare with 2+ entities?"}
+  CMP -->|"yes: per-entity search + rerank"| EV
+  CMP -->|"no"| EV["Evidence selection (400–600 tokens;<br/>sentence head on Ling)"]
   HOP -.-> EV
-  EV --> COMP["Optional compute: ratios, units, calc"]
+  EV --> ABS{"16-weight abstention head"}
+  ABS -->|"mismatched subject: drop sources"| COMP
+  ABS -->|"keep evidence"| COMP["Compute: Wikidata ratios, units,<br/>or JSON calc (if sure)"]
   INT -.->|"calc"| COMP
-  COMP --> GEN["Ling, MiniCPM or Gemma streams the answer"]
+
+  COMP --> GEN["Ling, MiniCPM (+ DSpark), or Gemma NPU<br/>streams answer (stops stray &lt;think&gt;)"]
+  PREP -.-> GEN
   THINK["Optional thinking mode"] -.-> GEN
-  GEN --> CHK["Citation post-check"]
-  CHK --> ANS["Answer with citations"]
+  RR -.->|"simple lookup: runs off critical path"| SPAN["1.39 MB top-3 Ettin span head<br/>+ agreement check"]
+  SPAN -.->|"updates card with featured snippet"| CARD
+  GEN --> CHK["Citation + number + rarity support check"]
+  CHK --> ANS
 ```
 
 </details>

@@ -8,9 +8,9 @@ I built it for the poidh bounty [Build the Best Offline AI Research App for Andr
 
 [Download the APK](https://github.com/0xPD33/commonplace/releases/latest) · [Install](#install-on-a-phone) · [Bounty requirements](#bounty-requirements) · [Under the hood](#under-the-hood) · [Packs on Hugging Face](https://huggingface.co/datasets/0xPD33/commonplace-packs) · [Build from source](docs/INSTALL.md#build-from-source) · [Changelog](CHANGELOG.md)
 
-<p align="center"><img src="docs/images/demo.webp" width="720" alt="Side-by-side real-time comparison of Commonplace 0.4.1 and 0.5.0 on a Pixel 10: Gemma 4 E2B answers twice as fast in 0.5.0"></p>
+<p align="center"><img src="docs/images/demo.webp" width="720" alt="Side-by-side real-time comparison of Commonplace 0.4.1 and 0.5.0 on a Pixel 10: Gemma 4 E2B finishes in 2.4 s vs 4.6 s"></p>
 
-*Real screen recordings of 0.4.1 and 0.5.0 on a Pixel 10 (Tensor G5 NPU), not sped up. Watch the [full-resolution comparison MP4 (2.1 MB)](docs/media/commonplace-0.5.0-compare.mp4) or the older 95-second tour of 0.4.0 with sound ([MP4, 17 MB](docs/media/commonplace-showcase.mp4)).*
+*Real screen recordings of 0.4.1 and 0.5.0 on a Pixel 10 (Tensor G5 NPU), synced to the exact Send frame and not sped up: 2.4 s vs 4.6 s (1.9× faster) on the same question ([MP4, 882 KB](docs/media/commonplace-0.5.0-compare.mp4)). An older 95-second tour of 0.4.0 with sound is also available ([MP4, 17 MB](docs/media/commonplace-showcase.mp4)).*
 
 ## Screens
 
